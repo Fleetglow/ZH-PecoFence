@@ -175,9 +175,8 @@ pub(super) fn user_agent() -> String {
     format!("PecoFence/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The release API, the prefix its files must be downloaded from, and the site's copy of the
-/// latest release.
-fn source(test_instance: bool) -> (String, String, String) {
+/// The release API, its download prefix, and the optional fallback served by test instances.
+fn source(test_instance: bool) -> (String, String, Option<String>) {
     match pecofence_core::brand::var(URL_VAR) {
         Ok(url) if test_instance && url.starts_with("http://127.0.0.1:") => {
             let origin = url.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
@@ -185,12 +184,12 @@ fn source(test_instance: bool) -> (String, String, String) {
                 .ok()
                 .filter(|u| u.starts_with("http://127.0.0.1:"))
                 .unwrap_or_else(|| format!("{origin}update.json"));
-            (url, origin, site)
+            (url, origin, Some(site))
         }
         _ => (
             updates::latest_release_url(),
             updates::download_base(),
-            updates::site_update_url(),
+            None,
         ),
     }
 }
@@ -244,10 +243,8 @@ fn site_copy(site: &str, base: &str, ui_language: &str) -> std::result::Result<R
     updates::parse_site_update(&String::from_utf8_lossy(&body), base, ui_language)
 }
 
-/// The latest release: from GitHub's API, or from the site's copy when the API gives no good
-/// answer in time. For a newer one from GitHub also the first point of its Store notes in the
-/// UI language `ui_language` (one more request, only then: GitHub's raw file, or the site's
-/// copy of the same version when that file cannot be read; a failure only loses that line).
+/// Checks the fork’s GitHub releases and reads localized notes for a newer version.
+/// Test instances can also read a local fallback feed.
 fn check(test_instance: bool, ui_language: &str) -> std::result::Result<Done, String> {
     let (url, base, site) = source(test_instance);
     let started = Instant::now();
@@ -256,12 +253,15 @@ fn check(test_instance: bool, ui_language: &str) -> std::result::Result<Done, St
     let mut release = match github {
         Ok(release) => release,
         Err(first) => {
+            let Some(site) = site.as_deref() else {
+                return Err(first);
+            };
             tracing::info!(
                 error = %first,
                 waited_ms = started.elapsed().as_millis() as u64,
                 "update: no answer from GitHub; asking the site"
             );
-            let release = site_copy(&site, &base, ui_language)
+            let release = site_copy(site, &base, ui_language)
                 .map_err(|second| format!("GitHub: {first}; the site: {second}"))?;
             tracing::info!(
                 version = %release.version,
@@ -292,9 +292,8 @@ fn check(test_instance: bool, ui_language: &str) -> std::result::Result<Done, St
                     "update: Store notes read"
                 );
             }
-            // GitHub's raw files are out of reach on many networks that reach its API: the
-            // site's copy holds the same line while it is of the same version.
-            Err(e) => match site_copy(&site, &base, ui_language) {
+            Err(error) if site.is_none() => tracing::info!(%error, "update: notes unavailable"),
+            Err(e) => match site_copy(site.as_deref().unwrap_or_default(), &base, ui_language) {
                 Ok(copy) if copy.version == release.version => {
                     release.store_line = copy.store_line;
                     tracing::info!(
@@ -672,10 +671,8 @@ impl App {
                 }
             }
             ("openReleasePage", Status::Available(release)) => open_release_page(&release.page),
-            // 「打开下载页」 beside a failed check or download: the site's download section.
-            ("openDownloadPage", _) => open_release_page(&updates::site_download_page(
-                pecofence_core::i18n::language().tag(),
-            )),
+            // 「打开下载页」 beside a failed check or download.
+            ("openDownloadPage", _) => open_release_page(&updates::download_page()),
             _ => {}
         }
     }
@@ -1080,10 +1077,7 @@ impl App {
                 ),
                 release.page.clone(),
             ),
-            None => (
-                "PecoFence".to_string(),
-                updates::site_download_page(pecofence_core::i18n::language().tag()),
-            ),
+            None => ("PecoFence".to_string(), updates::download_page()),
         };
         open_release_page(&page);
         if let Some(notice) = self.updates.notice.take() {

@@ -1,11 +1,15 @@
 //! In-app updates for the installer and ZIP editions (the Store updates the app itself):
 //! whether GitHub's latest release is newer and which file the installer downloads. The
-//! network and the hand-off to setup live in the app. The project's website holds a copy of
-//! the latest release (`update.json`) for networks that cannot reach GitHub's API.
+//! network and the hand-off to setup live in the app. This fork checks its own releases.
 
 use serde::Deserialize;
 
-pub const REPOSITORY: &str = "DayuanJiang/PecoFence";
+pub const REPOSITORY: &str = "Fleetglow/ZH-PecoFence";
+
+/// The fork’s download page, including its Windows installer and ZIP.
+pub fn download_page() -> String {
+    format!("https://github.com/{REPOSITORY}/releases/latest")
+}
 
 /// GitHub's newest published release; drafts and prereleases are never "latest".
 pub fn latest_release_url() -> String {
@@ -334,7 +338,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 mod tests {
     use super::*;
 
-    const BASE: &str = "https://github.com/DayuanJiang/PecoFence/releases/download/";
+    const BASE: &str = "https://github.com/Fleetglow/ZH-PecoFence/releases/download/";
 
     fn release_json(tag: &str, assets: &[(&str, &str)]) -> String {
         let assets: Vec<_> = assets
@@ -388,7 +392,7 @@ mod tests {
         // Not the response's html_url: that is never opened.
         assert_eq!(
             release.page,
-            "https://github.com/DayuanJiang/PecoFence/releases/tag/v0.1.4"
+            "https://github.com/Fleetglow/ZH-PecoFence/releases/tag/v0.1.4"
         );
         assert_eq!(
             release.setup,
@@ -575,20 +579,20 @@ mod tests {
         assert_eq!(
             store_notes_url(RAW_BASE, "0.3.3", "en").as_deref(),
             Some(
-                "https://raw.githubusercontent.com/DayuanJiang/PecoFence/v0.3.3/docs/store/v2-i18n/en-US.json"
+                "https://raw.githubusercontent.com/Fleetglow/ZH-PecoFence/v0.3.3/docs/store/v2-i18n/en-US.json"
             )
         );
         assert_eq!(
             store_notes_url("http://127.0.0.1:8721/", "0.3.3", "zh-CN").as_deref(),
             Some(
-                "http://127.0.0.1:8721/DayuanJiang/PecoFence/v0.3.3/docs/store/v2-i18n/zh-CN.json"
+                "http://127.0.0.1:8721/Fleetglow/ZH-PecoFence/v0.3.3/docs/store/v2-i18n/zh-CN.json"
             )
         );
         assert_eq!(store_notes_url(RAW_BASE, "0.3.3", "system"), None);
         assert_eq!(
             store_notes_url(RAW_BASE, "0.5.6", "tr").as_deref(),
             Some(
-                "https://raw.githubusercontent.com/DayuanJiang/PecoFence/v0.5.6/docs/store/v2-i18n/tr.json"
+                "https://raw.githubusercontent.com/Fleetglow/ZH-PecoFence/v0.5.6/docs/store/v2-i18n/tr.json"
             )
         );
     }

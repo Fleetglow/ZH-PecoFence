@@ -52,8 +52,8 @@ while ($true) {
     $json = $jsonHead + $(if ($zipSize) { ',{"name":"' + $zipName + '","browser_download_url":"' + $base + $Tag + '/' + $zipName + '","size":' + $zipSize + '}' }) + ']}'
     $site = $siteHead + $(if ($zipSize) { ',"zip":' + $zipSize }) + '}'
     $send = -1
-    $lang = if ($path -match "^/DayuanJiang/PecoFence/$Tag/docs/store/v2-i18n/([A-Za-z-]+)\.json$") { $Matches[1] } else { $null }
-    if ($path -eq '/repos/DayuanJiang/PecoFence/releases/latest') { $body = [Text.Encoding]::UTF8.GetBytes($json); $type = 'application/json'; $code = '200 OK' }
+    $lang = if ($path -match "^/Fleetglow/ZH-PecoFence/$Tag/docs/store/v2-i18n/([A-Za-z-]+)\.json$") { $Matches[1] } else { $null }
+    if ($path -eq '/repos/Fleetglow/ZH-PecoFence/releases/latest') { $body = [Text.Encoding]::UTF8.GetBytes($json); $type = 'application/json'; $code = '200 OK' }
     elseif ($path -eq '/update.json') { $body = [Text.Encoding]::UTF8.GetBytes($site); $type = 'application/json'; $code = '200 OK' }
     elseif ($lang -and $notes.ContainsKey($lang)) { $body = [Text.Encoding]::UTF8.GetBytes($notes[$lang]); $type = 'text/plain; charset=utf-8'; $code = '200 OK' }
     elseif ($zipSize -and $path -eq "/$Tag/$zipName" -and $zipMode -ne 'missing') {

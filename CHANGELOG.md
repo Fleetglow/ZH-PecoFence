@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.7
+
+- 文件夹栅栏和普通栅栏中打开的文件夹支持手动排序。应用会记住每个文件夹的顺序，拖动后可用 `Ctrl+Z` 撤销。
+- 设置 → 常规 → 外观新增「标题宽度」。选择「均分」后，顶部标签等宽排列，空间不足时可横向滚动。
+- 安装版和便携版的应用内更新从 Fleetglow/ZH-PecoFence 获取。
+
 ## 0.5.6
 
 - Other programs' right-click menu entries and property pages no longer run inside PecoFence (reports of an extension that ended PecoFence or froze it: GitHub #167 by @dudantas, #178 by @Jjiaoziao, feedback #97, #269, #276, #298; the TortoiseSVN crash below). Windows loads the menu extensions and property pages of the installed programs into whatever program asks for a file's right-click menu or its 属性. That program was PecoFence, so an extension that crashed ended PecoFence (the watchdog started it again, with Windows' entries off), and one that hung stopped every fence for about 35 seconds until PecoFence ended itself. A new program beside `pecofence.exe` takes them now: `pecofence-shell.exe`, the shell helper (in Task Manager: "PecoFence helper").

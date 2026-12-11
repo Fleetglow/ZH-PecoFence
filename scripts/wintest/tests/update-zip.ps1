@@ -68,7 +68,7 @@ function Again([string]$Mode = 'ok', [string]$Zip = '', [int]$Confirm = 12000) {
   Remove-Item -LiteralPath "$PfApp\config\notices.json" -ErrorAction SilentlyContinue
   if (-not $Zip) { $Zip = $script:NextZip }
   Set-Content "$PfRun\feed-zip.txt" "$Mode $Zip"
-  $env:PECOFENCE_UPDATE_URL = 'http://127.0.0.1:8721/repos/DayuanJiang/PecoFence/releases/latest'
+  $env:PECOFENCE_UPDATE_URL = 'http://127.0.0.1:8721/repos/Fleetglow/ZH-PecoFence/releases/latest'
   # The first check 4 s after the start; the new version is confirmed after $Confirm ms.
   $env:PECOFENCE_TEST_UPDATE_MS = "4000,600000,600000,600000,$Confirm"
   $env:PECOFENCE_WEBVIEW_ARGS = '--remote-debugging-port=9352'

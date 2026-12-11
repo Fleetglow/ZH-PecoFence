@@ -25,7 +25,7 @@ function NoticesFile() { $st = PfJson status; return (Join-Path (Split-Path $st.
 # PecoFence again with a clean notice record (or not) and the given feed; waits for the first check.
 function Restart([string]$url = '', [switch]$Installer, [switch]$KeepNotices, [string]$Lang = 'en') {
   # The kit runs the lines before the first case apart: the feed's address is spelled out here.
-  if (-not $url) { $url = 'http://127.0.0.1:8721/repos/DayuanJiang/PecoFence/releases/latest' }
+  if (-not $url) { $url = 'http://127.0.0.1:8721/repos/Fleetglow/ZH-PecoFence/releases/latest' }
   PfQuit
   Remove-Item "$PfApp\unins000.exe" -ErrorAction SilentlyContinue
   if ($Installer) { Set-Content "$PfApp\unins000.exe" 'test' }
@@ -261,7 +261,7 @@ Check 'with 自动检查更新 off nothing is asked' ($skip -and (FeedHits) -eq 
 Pf settings set autoCheckUpdates true | Out-Null
 
 Case 'offline: nothing shown, one retry'
-Restart 'http://127.0.0.1:8799/repos/DayuanJiang/PecoFence/releases/latest'
+Restart 'http://127.0.0.1:8799/repos/Fleetglow/ZH-PecoFence/releases/latest'
 $fail = WaitLine 'update: the automatic check failed; one more try' 40
 $again = WaitLine 'update: the automatic check failed again; next try tomorrow' 40
 Start-Sleep -Seconds 2
