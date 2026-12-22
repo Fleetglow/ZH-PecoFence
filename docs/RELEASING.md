@@ -76,12 +76,13 @@ app's drawing memory is a fraction of what a 4K monitor needs.
 
 ## Versioned release
 
-Update the workspace version in `Cargo.toml`, regenerate `Cargo.lock` if needed,
-and update `CHANGELOG.md`. Push a matching `v<version>` tag:
+Set `workspace.metadata.pecofence.release-version` in `Cargo.toml` to the upstream
+version plus the fork revision. Update `workspace.package.version` and `Cargo.lock`
+when the upstream baseline changes. Update `CHANGELOG.md`, then push the matching tag:
 
 ```powershell
-git tag v0.0.1
-git push origin v0.0.1
+git tag v0.5.6.1
+git push fork v0.5.6.1
 ```
 
 The release workflow checks the tag against `Cargo.toml`, verifies the project,

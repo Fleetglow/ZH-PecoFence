@@ -86,7 +86,8 @@ def main():
     parser.add_argument("--iscc", help="ISCC.exe; default: the ISCC variable, PATH, then common install folders")
     args = parser.parse_args()
     iscc = find_iscc(args.iscc)
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    version = workspace["metadata"]["pecofence"]["release-version"]
     base = f"pecofence-v{version}-x64"
     dist = ROOT / "dist"
     payload = dist / ".staging" / f"{base}-installed"
@@ -152,7 +153,7 @@ def main():
         installers = []
         # Synthetic versions test upgrade policy without altering workspace versions.
         for number in (1, 2):
-            test_version = f"0.0.{number}"
+            test_version = f"0.0.1.{number}"
             run([iscc, "--quiet", f"--define=PayloadDir={fixture}",
                  f"--define=AppVersion={test_version}", f"--define=Repository={args.repository}",
                  f"--define=TestIdentity={identity}", f"--output-dir={stage}",
@@ -184,7 +185,7 @@ def main():
 
         setup(old, "install", f"/DIR={installed}", "/TASKS=desktopicon")
         assert Path(reg_value(uninstall_key, "InstallLocation")) == installed
-        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.1"
+        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.1.1"
         assert reg_value(uninstall_key, "URLUpdateInfo") == f"https://github.com/{args.repository}/releases"
         assert all(reg_value(RUN, name) is None for name in run_names), "Setup enabled autostart"
         assert desktop_link.is_file() and (menu_group / f"{product_name}.lnk").is_file()
@@ -206,15 +207,15 @@ def main():
         (installed / "pecofence-cli.exe").write_bytes(b"stale binary fixture")
         setup(new, "upgrade")
         assert Path(reg_value(uninstall_key, "InstallLocation")) == installed
-        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.2"
+        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.1.2"
         assert (installed / "pecofence-cli.exe").read_bytes() == (payload / "pecofence-cli.exe").read_bytes()
         assert all(p.read_bytes() == data for p, data in retained.items())
         assert len(list(installed.glob("unins*.exe"))) == 1
         passed.append("upgrade reuses directory/uninstaller, replaces binaries and preserves added data")
 
         setup(old, "reject-downgrade", success=False)
-        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.2"
-        passed.append("numeric version downgrade is blocked")
+        assert reg_value(uninstall_key, "DisplayVersion") == "0.0.1.2"
+        passed.append("numeric fork revision downgrade is blocked")
 
         # The in-app updater: setup waits for the exiting app, then starts it again; a failed
         # update starts the old copy instead. Test installers only log the start.

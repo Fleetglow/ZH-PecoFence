@@ -132,7 +132,7 @@ impl App {
             "start",
             if args.restarted_after_crash.is_some() {
                 "after_crash"
-            } else if !last_app.is_empty() && last_app != env!("CARGO_PKG_VERSION") {
+            } else if !last_app.is_empty() && last_app != pecofence_core::brand::RELEASE_VERSION {
                 "after_update"
             } else if after_explorer_s.is_none_or(|s| s < SIGN_IN_WINDOW_S) {
                 // A guess: at sign-in PecoFence starts right after Explorer, or before it.
@@ -264,12 +264,12 @@ impl App {
         let windows = format!("10.0.{}", desktop::os_build());
         recorder::update(move |report| {
             // What a start of another version found that day is left to that version.
-            let before = match report.app == env!("CARGO_PKG_VERSION") {
+            let before = match report.app == pecofence_core::brand::RELEASE_VERSION {
                 true => report.health.take(),
                 false => serde_json::json!({ "memoryMB": report.health["memoryMB"] }),
             };
             report.health = health(&before, &report.day, &start, memory_mb);
-            report.app = env!("CARGO_PKG_VERSION").to_string();
+            report.app = pecofence_core::brand::RELEASE_VERSION.to_string();
             report.edition = edition;
             report.windows = windows;
             report.language = pecofence_core::i18n::language().tag().to_string();

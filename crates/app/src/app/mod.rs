@@ -1318,7 +1318,7 @@ impl App {
             restart_line_ms,
         ] = restart_ms(args.restart_times.as_deref());
         tracing::info!(
-            version = env!("CARGO_PKG_VERSION"),
+            version = pecofence_core::brand::RELEASE_VERSION,
             install = install.as_str(),
             packaged = process::is_packaged(),
             elevated = ?process::is_elevated(process::current_pid()),

@@ -8,6 +8,7 @@
 #ifndef Repository
   #error Repository is required
 #endif
+; Strip only a prerelease suffix, keeping all four numeric parts of a fork version.
 #define NumericVersion Copy(AppVersion, 1, Pos('-', AppVersion + '-') - 1)
 #define ProductId "DayuanJiang.PecoFence"
 #define ProductName "PecoFence"

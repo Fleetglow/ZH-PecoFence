@@ -447,12 +447,12 @@ fn read_request(connection: impl Read) -> Result<Request, ReadError> {
                 ErrorCode::VersionMismatch,
                 format!(
                     "the CLI speaks protocol {v}, this PecoFence {} speaks protocol {PROTOCOL_VERSION}",
-                    env!("CARGO_PKG_VERSION")
+                    pecofence_core::brand::RELEASE_VERSION
                 ),
             )
             .hint(format!(
                 "Update pecofence-cli to match PecoFence {}, or restart PecoFence",
-                env!("CARGO_PKG_VERSION")
+                pecofence_core::brand::RELEASE_VERSION
             ))
             .into());
         }

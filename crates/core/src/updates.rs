@@ -304,9 +304,9 @@ pub fn parse_site_update(
     })
 }
 
-/// `major.minor.patch`, with an optional `-prerelease` (letters, digits, `.`, `-`) that sorts
-/// before the release.
-pub fn parse_version(version: &str) -> Option<([u64; 3], bool)> {
+/// `major.minor.patch[.revision]`, with an optional `-prerelease` (letters, digits, `.`,
+/// `-`). A missing revision sorts as zero.
+pub fn parse_version(version: &str) -> Option<([u64; 4], bool)> {
     let (numbers, prerelease) = match version.split_once('-') {
         Some((numbers, suffix)) => {
             let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
@@ -317,8 +317,19 @@ pub fn parse_version(version: &str) -> Option<([u64; 3], bool)> {
         }
         None => (version, false),
     };
-    let mut parts = numbers.split('.').map(|p| p.parse::<u64>().ok());
-    let parsed = [parts.next()??, parts.next()??, parts.next()??];
+    let mut parts = numbers.split('.').map(|part| {
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()
+        } else {
+            None
+        }
+    });
+    let parsed = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next().unwrap_or(Some(0))?,
+    ];
     parts.next().is_none().then_some((parsed, prerelease))
 }
 
@@ -370,8 +381,70 @@ mod tests {
         assert!(!is_newer("0.2.0-../../x", "0.1.0-a"));
         assert!(!is_newer("0.2.0-", "0.1.0-a"));
         assert!(!is_newer("0.1", "0.0.1"));
-        assert!(!is_newer("0.1.4.1", "0.1.3"));
+        assert!(!is_newer("0.1.4.1.2", "0.1.3"));
         assert!(!is_newer("latest", "0.1.3"));
+    }
+
+    #[test]
+    fn fork_revisions_compare_with_upstream_and_prereleases() {
+        assert!(is_newer("0.5.6.1", "0.5.6"));
+        assert!(is_newer("0.5.6.2", "0.5.6.1"));
+        assert!(is_newer("0.5.6.10", "0.5.6.2"));
+        assert!(is_newer("0.5.7", "0.5.6.1"));
+        assert!(!is_newer("0.5.6", "0.5.6.1"));
+        assert!(!is_newer("0.5.6.1", "0.5.6.1"));
+        assert!(!is_newer("0.5.6.0", "0.5.6"));
+        assert!(is_newer("0.5.6.1", "0.5.6.1-beta.1"));
+        assert!(!is_newer("0.5.7-beta.1", "0.5.6.1"));
+        for invalid in [
+            "0.5.6.",
+            "0.5.6.1.2",
+            "0.5.6.+1",
+            "0.5.6.1/../x",
+            "0.5.6.1-../x",
+        ] {
+            assert!(parse_version(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fork_release_assets_work_in_both_feeds() {
+        let setup = "pecofence-v0.5.6.1-x64-setup.exe";
+        let zip = "pecofence-v0.5.6.1-x64-portable.zip";
+        let setup_url = format!("{BASE}v0.5.6.1/{setup}");
+        let zip_url = format!("{BASE}v0.5.6.1/{zip}");
+        let github = parse_release(
+            &release_json("v0.5.6.1", &[(setup, &setup_url), (zip, &zip_url)]),
+            BASE,
+        )
+        .unwrap();
+        let site = parse_site_update(
+            r#"{"version":"0.5.6.1","setup":true,"zip":5000000}"#,
+            BASE,
+            "en",
+        )
+        .unwrap();
+        for release in [github, site] {
+            assert_eq!(release.version, "0.5.6.1");
+            assert_eq!(
+                release.setup.unwrap(),
+                SetupAsset {
+                    name: setup.into(),
+                    url: setup_url.clone()
+                }
+            );
+            assert_eq!(
+                release.zip.unwrap(),
+                ZipAsset {
+                    url: zip_url.clone(),
+                    size: 5_000_000
+                }
+            );
+        }
+        assert!(parse_release(&release_json("v0.5.6.1/../x", &[]), BASE).is_err());
+        assert!(
+            parse_site_update(r#"{"version":"0.5.6.1/../x","setup":true}"#, BASE, "en").is_err()
+        );
     }
 
     #[test]

@@ -882,7 +882,7 @@ impl App {
                 .map(|(id, name, current)| serde_json::json!({ "id": id, "name": name, "current": current }))
                 .collect::<Vec<_>>(),
             "pickedColors": self.picked_colors,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": pecofence_core::brand::RELEASE_VERSION,
             "storeEdition": super::rating::store_edition(),
             // Store edition: Windows' state of the startup switch (`StartupState` names).
             "startupState": self.store_startup_state.map(|s| format!("{s:?}")),

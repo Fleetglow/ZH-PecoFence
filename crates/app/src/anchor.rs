@@ -18,8 +18,8 @@ pub const SENTINEL_CLASS: &str = "PecoFence.Sentinel";
 const TIMER_ANCHOR_CHECK: usize = 10;
 const TIMER_RETRY: usize = 11;
 const TIMER_QUICKHIDE: usize = 13;
-/// To the sentinel window: Explorer's answer which of Windows' desktop icons is under the
-/// pointer (`shell_icons::ask_desktop_icon_hovered`; wParam the question's number, lParam the
+/// To the sentinel window: Explorer's answer which of Windows' desktop icons is at the
+/// saved press point (`shell_icons::ask_desktop_icon_hovered`; wParam the question's number, lParam the
 /// icon's index, -1 for none, -2 for no answer).
 const WM_ICON_HOVERED: u32 = msg::WM_APP + 2;
 /// How long a press waits for that answer at most: the thread that asks gives up after 200 ms
@@ -46,11 +46,6 @@ const SWITCHER_CLASS: &str = "VirtualDesktopHotkeySwitcher";
 /// Top-level window class of Start, search and the notification centre (an app's core window is
 /// a child of its frame window).
 const SHELL_CORE_WINDOW: &str = "Windows.UI.Core.CoreWindow";
-/// Windows 10: the desktop's clicks followed after a switch (`follow_desktop_after_switch`)
-/// stop being followed this long after it unless the desktop came to the front meanwhile: the
-/// sink gets every mouse move while it is on.
-const TIMER_SWITCH_FOLLOW_END: usize = 19;
-const SWITCH_FOLLOW_MS: u32 = 10_000;
 /// Explorer reordered windows while the anchor was busy (`on_shell_reorder` after all).
 const TIMER_REORDER_LATER: usize = 16;
 /// Explorer's z-order changes are checked while the desktop is in front and this long after a
@@ -60,9 +55,10 @@ const SHELL_REORDER_WATCH_MS: u128 = 1000;
 /// boxes (Server 2025). Past it, the z-order event and the 2 s check put the fences back.
 const PARKED_LOWER_WAIT: Duration = Duration::from_millis(250);
 const QUICKHIDE_DELAY_MS: u32 = 300;
-/// While a rectangle is drawn on the desktop: Esc is looked for this often (the desktop has
-/// the keyboard, not PecoFence).
+/// Escape, the final pointer position and a missed release are checked while a drag is active.
 const TIMER_MARQUEE_WATCH: usize = 20;
+/// Mouse input and Explorer replies received during a re-entrant window message.
+const TIMER_MOUSE_REPLAY: usize = 21;
 const MARQUEE_WATCH_MS: u32 = 16;
 /// The rectangle is reported at most this often while it is drawn: once per frame of a 144 Hz
 /// screen. Every report redraws it and looks for the fences and icons under it.
@@ -124,11 +120,6 @@ fn sink_behind(hwnd: HWND, under: HWND) -> Result<()> {
         desktop::insert_after(hwnd, under)?;
     }
     Ok(())
-}
-
-/// The taskbar (it keeps the foreground after a Windows 10 virtual-desktop switch).
-fn is_taskbar(class: &str) -> bool {
-    class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
 }
 
 /// Our own click-through drag feedback (the drop outline sits directly below the dragged fence,
@@ -201,36 +192,133 @@ pub type AnchorCell = Rc<RefCell<Option<DesktopAnchor>>>;
 /// A left press whose place Explorer is asked about (`QuickHide::press_out`).
 struct HeldPress {
     ask: usize,
+    asked_at: Instant,
     pt: POINT,
     at: Instant,
     /// `DesktopAnchor::press_at`.
     marquee_only: bool,
 }
 
-/// A button report that waits behind a `HeldPress`: what it said, where the pointer was and
-/// when it came.
+/// A mouse button report, including its position and time for replay after Explorer answers.
+#[derive(Clone, Copy)]
 struct HeldReport {
     left_down: bool,
     left_up: bool,
     right_up: bool,
     pt: POINT,
+    time: u32,
+}
+
+/// The pointer's last position and the extent of consecutive moves while a press waits.
+#[derive(Clone, Copy)]
+struct DesktopMotion {
+    last: POINT,
+    bounds: RECT,
+}
+
+impl DesktopMotion {
+    fn at(pt: POINT) -> Self {
+        Self {
+            last: pt,
+            bounds: marquee_rect(pt, pt),
+        }
+    }
+
+    fn include(&mut self, newer: Self) {
+        self.last = newer.last;
+        self.bounds.left = self.bounds.left.min(newer.bounds.left);
+        self.bounds.top = self.bounds.top.min(newer.bounds.top);
+        self.bounds.right = self.bounds.right.max(newer.bounds.right);
+        self.bounds.bottom = self.bounds.bottom.max(newer.bounds.bottom);
+    }
+
+    fn crossed(self, origin: POINT) -> bool {
+        let (sx, sy) = window::drag_threshold();
+        origin.x - self.bounds.left > sx
+            || self.bounds.right - origin.x > sx
+            || origin.y - self.bounds.top > sy
+            || self.bounds.bottom - origin.y > sy
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DesktopInput {
+    Button(HeldReport),
+    Motion(DesktopMotion),
+}
+
+enum MouseMessage {
+    Input(DesktopInput),
+    IdleMotion,
+    IconHovered(usize, isize),
+    IconsSelected(usize, isize),
+    Unreadable,
+}
+
+/// Captures a raw report before another message can replace its timestamp or cursor position.
+fn read_mouse_message(tracking: bool, lparam: isize) -> MouseMessage {
+    let Some(buttons) = rawinput::mouse_buttons_from_wm_input(lparam, tracking) else {
+        return MouseMessage::Unreadable;
+    };
+    let button_report = buttons.left_down || buttons.left_up || buttons.right_up;
+    if !button_report && !tracking {
+        return MouseMessage::IdleMotion;
+    }
+    let pt = buttons
+        .moved_to
+        .map_or_else(window::message_position, |(x, y)| POINT { x, y });
+    let input = if button_report {
+        DesktopInput::Button(HeldReport {
+            left_down: buttons.left_down,
+            left_up: buttons.left_up,
+            right_up: buttons.right_up,
+            pt,
+            time: window::message_time(),
+        })
+    } else {
+        DesktopInput::Motion(DesktopMotion::at(pt))
+    };
+    MouseMessage::Input(input)
+}
+
+/// WinEvent and mouse message timestamps share a wrapping Windows tick count.
+fn follows_press(event: u32, press: u32) -> bool {
+    // In the same tick, prefer preserving the press.
+    (event.wrapping_sub(press) as i32) > 0
+}
+
+/// Time in the Windows message queue expressed on the app's monotonic clock.
+fn instant_at_tick(time: u32) -> Instant {
+    let now = Instant::now();
+    let age = Duration::from_millis(window::tick_count().wrapping_sub(time).into());
+    now.checked_sub(age).unwrap_or(now)
+}
+
+/// First click candidate, retained after release until the next press.
+struct PendingClick {
     at: Instant,
+    origin: POINT,
+    down: bool,
 }
 
 #[derive(Default)]
 struct QuickHide {
     fences_hidden: bool,
     sink_registered: bool,
-    /// First click candidate: when and where.
-    pending_click: Option<(Instant, POINT)>,
+    pending_click: Option<PendingClick>,
     /// Double-click confirmed; the toggle fires after a short delay unless a drag starts.
     pending_toggle: Option<POINT>,
+    /// The newest raw primary press, compared with the time Windows changed foreground.
+    last_primary_press: Option<u32>,
+    /// Whether the raw input stream has reported a down without its up yet.
+    raw_primary_held: bool,
+    /// A recovered press already handled before the raw down reached us.
+    recovered_press_at: Option<u32>,
     /// A press on Explorer's desktop list while Windows' icons show: whether it is on an icon
-    /// is asked of Explorer on a thread (`ask_press_on_icon`); the press is carried out when
-    /// the answer is in. The button reports that come meanwhile wait behind it, in order.
+    /// is asked of Explorer on a thread (`ask_desktop_icon_hovered`). Input waits behind it in order.
     press_out: Option<HeldPress>,
     press_asks: usize,
-    held_reports: Vec<HeldReport>,
+    held_reports: Vec<DesktopInput>,
     /// The number of the last question to Explorer whether one of Windows' icons is selected
     /// (`ask_icon_selected`), and that its answer is still out.
     icon_ask: usize,
@@ -242,6 +330,10 @@ struct QuickHide {
     marquee_origin: Option<POINT>,
     /// The pointer left the drag threshold since that press: the marquee is being drawn.
     marquee_live: bool,
+    /// Windows tick of the latest completed marquee, including a release replayed after Explorer's answer.
+    last_marquee_release: Option<u32>,
+    /// A drag finished before the desktop's activation was delivered; also protects untimed polls.
+    marquee_finished_on_activation: bool,
     /// Cursor position last reported with `MarqueeEvent::Moved`, and when.
     marquee_last: Option<POINT>,
     marquee_reported: Option<Instant>,
@@ -280,15 +372,80 @@ enum PressRefused {
 }
 
 impl QuickHide {
-    /// The desktop came to the front with the pointer at `pt`, the primary button `held` down
-    /// or not. A press on the desktop that brought it there while the raw input sink was off
-    /// reached Explorer unseen, so it counts as the first click here. Nothing else does: with
-    /// the sink on, raw input reports that press itself (just before or just after this event),
-    /// and a click on an item of Explorer's menu (刷新) brings the desktop back on its release.
-    fn desktop_activated(&mut self, sink_was_on: bool, held: bool, now: Instant, pt: POINT) {
-        if !sink_was_on && held {
-            self.pending_click = Some((now, pt));
+    fn record_marquee_release(&mut self, time: u32, before_activation: bool) {
+        self.last_marquee_release = Some(time);
+        if before_activation {
+            self.marquee_finished_on_activation = true;
         }
+    }
+
+    fn finished_before_activation(&mut self, time: Option<u32>) -> bool {
+        let finished = std::mem::take(&mut self.marquee_finished_on_activation);
+        match time {
+            Some(event) => self
+                .last_marquee_release
+                .is_some_and(|release| !follows_press(event, release)),
+            None => finished,
+        }
+    }
+
+    fn needs_desktop_press_recovery(&self, held: bool, finished: bool) -> bool {
+        held && !finished
+            && !self.raw_primary_held
+            && self.recovered_press_at.is_none()
+            && self.marquee_origin.is_none()
+            && self.press_out.is_none()
+    }
+
+    /// Tracks the raw button edges before a report can be queued behind Explorer's answer.
+    /// A down posted before recovery is the same press. Keep its up and any other buttons.
+    fn note_primary_buttons(&mut self, buttons: &mut HeldReport) {
+        if buttons.left_up {
+            self.raw_primary_held = false;
+            self.recovered_press_at = None;
+        }
+        if buttons.left_down {
+            self.last_primary_press = Some(buttons.time);
+            self.raw_primary_held = true;
+            if self
+                .recovered_press_at
+                .take()
+                .is_some_and(|recovered| !follows_press(buttons.time, recovered))
+            {
+                buttons.left_down = false;
+            }
+        }
+    }
+
+    fn tracks_pending_click(&self) -> bool {
+        self.pending_click.as_ref().is_some_and(|click| click.down)
+    }
+
+    fn track_pending_click(&mut self, motion: DesktopMotion) {
+        if self
+            .pending_click
+            .as_ref()
+            .is_some_and(|click| click.down && motion.crossed(click.origin))
+        {
+            self.pending_click = None;
+        }
+    }
+
+    fn release_pending_click(&mut self, end: POINT) {
+        self.track_pending_click(DesktopMotion::at(end));
+        if let Some(click) = self.pending_click.as_mut() {
+            click.down = false;
+        }
+    }
+
+    /// A press recovered from foreground activation counts as the first click here. The
+    /// raw report for that same press, if one arrives, has its down stripped at intake.
+    fn remember_recovered_press(&mut self, now: Instant, pt: POINT) {
+        self.pending_click = Some(PendingClick {
+            at: now,
+            origin: pt,
+            down: true,
+        });
     }
 
     /// A press on the bare desktop at `pt`. The second click of a double-click (within
@@ -301,8 +458,9 @@ impl QuickHide {
         limit_ms: u128,
         slop: (i32, i32),
     ) -> Option<(u128, POINT)> {
-        if let Some((t0, p0)) = self.pending_click.take() {
-            let interval_ms = now.duration_since(t0).as_millis();
+        if let Some(click) = self.pending_click.take() {
+            let p0 = click.origin;
+            let interval_ms = now.duration_since(click.at).as_millis();
             if interval_ms <= limit_ms
                 && (pt.x - p0.x).abs() <= slop.0.max(4)
                 && (pt.y - p0.y).abs() <= slop.1.max(4)
@@ -310,7 +468,11 @@ impl QuickHide {
                 return Some((interval_ms, p0));
             }
         }
-        self.pending_click = Some((now, pt));
+        self.pending_click = Some(PendingClick {
+            at: now,
+            origin: pt,
+            down: true,
+        });
         None
     }
 }
@@ -343,9 +505,10 @@ fn drag_start(history: &[(u32, POINT)], now: u32) -> Option<POINT> {
     start
 }
 
-/// A marquee at least this large (device pixels, either axis) that began with the second click
-/// of a double-click is a drag, not a quick hide.
-const MARQUEE_MIN_PX: i32 = 48;
+fn past_drag_threshold(origin: POINT, pt: POINT) -> bool {
+    let (sx, sy) = window::drag_threshold();
+    (pt.x - origin.x).abs() > sx || (pt.y - origin.y).abs() > sy
+}
 
 /// A drag on the bare desktop as it happens (Explorer's own marquee selects nothing while the
 /// icons are hidden): the fences it touches are selected, and one that touches no fence offers
@@ -381,12 +544,6 @@ fn marquee_rect(a: POINT, b: POINT) -> RECT {
         right: a.x.max(b.x),
         bottom: a.y.max(b.y),
     }
-}
-
-/// A press on one of Windows' own desktop icons (they show while 「Windows 桌面图标」 is not 隐藏)
-/// selects, opens or drags that icon: it starts no marquee and counts for no quick hide.
-fn on_icon(hit: HWND) -> bool {
-    shell_icons::desktop_icon_hovered(hit)
 }
 
 /// Ctrl or Shift is down (physical state; the desktop, not us, has the keyboard focus).
@@ -557,8 +714,7 @@ pub struct DesktopAnchor {
     last_foreground: isize,
     /// Looks at the foreground left after a virtual-desktop switch (`TIMER_FOREGROUND_AFTER_SWITCH`).
     switch_looks: u8,
-    /// Windows 10 (the legacy desktop): the virtual desktop the foreground poll saw last (see
-    /// `follow_desktop_after_switch`).
+    /// The virtual desktop the foreground poll last saw, to end hover on a switch.
     poll_desktop: Option<[u8; 16]>,
     /// That window was the desktop (its comings and goings are logged, and the poll catches the
     /// ones Windows does not report).
@@ -574,6 +730,8 @@ pub struct DesktopAnchor {
     reorder_hook: Option<(u32, WinEventHook)>,
     /// This anchor's own cell, for the callback of a reorder hook installed later.
     cell: std::rc::Weak<RefCell<Option<DesktopAnchor>>>,
+    /// The latest foreground notification received during a re-entrant window message.
+    deferred_foreground: Rc<Cell<Option<(HWND, u32)>>>,
     /// The classes of other programs' windows inside Explorer's desktop window that a click on
     /// the desktop went to (`note_foreign_desktop_window`): each is logged once.
     foreign_desktop_hits: Vec<String>,
@@ -737,40 +895,45 @@ impl DesktopAnchor {
 
         let handler: MessageHandler = {
             let cell = cell.clone();
-            Box::new(move |_hwnd, message, wparam, _lparam| match message {
+            let deferred = RefCell::new(Vec::new());
+            Box::new(move |hwnd, message, wparam, lparam| match message {
                 msg::WM_MOUSEACTIVATE => Some(msg::MA_NOACTIVATE),
-                msg::WM_TIMER => {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(anchor) = guard.as_mut()
-                    {
-                        anchor.on_timer(wparam);
+                msg::WM_TIMER | WM_ICON_HOVERED | WM_ICONS_SELECTED | msg::WM_INPUT => {
+                    let mut guard = cell.try_borrow_mut().ok();
+                    let anchor = guard.as_deref_mut().and_then(Option::as_mut);
+                    // Read WM_INPUT before returning to DefWindowProc or dispatching more
+                    // messages. Its raw handle and message coordinates are only valid here.
+                    let incoming = match message {
+                        msg::WM_INPUT => Some(read_mouse_message(
+                            anchor.as_deref().is_none_or(|a| {
+                                a.tracks_mouse_motion() || !deferred.borrow().is_empty()
+                            }),
+                            lparam,
+                        )),
+                        WM_ICON_HOVERED => Some(MouseMessage::IconHovered(wparam, lparam)),
+                        WM_ICONS_SELECTED => Some(MouseMessage::IconsSelected(wparam, lparam)),
+                        _ => None,
+                    };
+                    if let Some(anchor) = anchor {
+                        if wparam == TIMER_MOUSE_REPLAY && message == msg::WM_TIMER {
+                            anchor.sentinel.kill_timer(TIMER_MOUSE_REPLAY);
+                        }
+                        let waiting = std::mem::take(&mut *deferred.borrow_mut());
+                        for event in waiting.into_iter().chain(incoming) {
+                            anchor.on_mouse_message(event);
+                        }
+                        if message == msg::WM_TIMER && wparam != TIMER_MOUSE_REPLAY {
+                            anchor.on_timer(wparam);
+                        }
+                    } else if let Some(event) = incoming {
+                        let mut waiting = deferred.borrow_mut();
+                        if waiting.is_empty() {
+                            window::set_timer(hwnd, TIMER_MOUSE_REPLAY, MARQUEE_WATCH_MS);
+                        }
+                        waiting.push(event);
                     }
-                    Some(0)
-                }
-                WM_ICON_HOVERED => {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(anchor) = guard.as_mut()
-                    {
-                        anchor.on_press_place_answer(wparam, _lparam);
-                    }
-                    Some(0)
-                }
-                WM_ICONS_SELECTED => {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(anchor) = guard.as_mut()
-                    {
-                        anchor.on_icon_selected_answer(wparam, _lparam);
-                    }
-                    Some(0)
-                }
-                msg::WM_INPUT => {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(anchor) = guard.as_mut()
-                    {
-                        anchor.on_raw_input(_lparam);
-                    }
-                    // Per docs, WM_INPUT must still reach DefWindowProc for cleanup.
-                    None
+                    // WM_INPUT must reach DefWindowProc for cleanup.
+                    (message != msg::WM_INPUT).then_some(0)
                 }
                 msg::WM_DESTROY => Some(0),
                 _ => None,
@@ -784,13 +947,15 @@ impl DesktopAnchor {
             .create(handler)?;
         sentinel.show_no_activate();
 
+        let deferred_foreground = Rc::new(Cell::new(None));
         let hook = {
             let cell = cell.clone();
+            let deferred = deferred_foreground.clone();
             let sentinel_hwnd = sentinel.hwnd().0 as isize;
-            WinEventHook::install(
+            WinEventHook::install_timed(
                 winevent::SYSTEM_FOREGROUND,
                 winevent::SYSTEM_FOREGROUND,
-                Box::new(move |_event, hwnd| {
+                Box::new(move |_event, hwnd, time| {
                     if counts_as_front(&desktop::class_name(hwnd), desktop::is_visible(hwnd)) {
                         note_front(hwnd);
                     } else {
@@ -802,12 +967,11 @@ impl DesktopAnchor {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(anchor) = guard.as_mut()
                     {
-                        anchor.on_foreground(hwnd);
+                        deferred.set(None);
+                        anchor.on_foreground_event(hwnd, Some(time));
                     } else {
-                        // The hook can run inside a call the anchor makes (a SendMessage pumps
-                        // it): dropped, the desktop coming to the front went unseen and its
-                        // double-click did nothing (Windows 10). The timer handles the change
-                        // once the anchor is free; it repeats until then.
+                        // The timer handles the latest change once the anchor is free.
+                        deferred.set(Some((hwnd, time)));
                         tracing::debug!(?hwnd, "foreground event while the anchor is busy");
                         window::set_timer(
                             HWND(sentinel_hwnd as *mut core::ffi::c_void),
@@ -871,31 +1035,18 @@ impl DesktopAnchor {
             last_foreground_at: Instant::now(),
             reorder_hook: None,
             cell: Rc::downgrade(&cell),
+            deferred_foreground,
             foreign_desktop_hits: Vec::new(),
             wallpaper_layer_watch: None,
             wallpaper_layer_seen: false,
             wallpaper_layer_asked: None,
         };
-        // The hook reports only changes of the foreground. With the desktop, the taskbar or no
-        // window in front (a start at sign-in, a restart after the process whose fence was in
-        // front ended) the desktop's clicks are followed from now on: a click there brings the
-        // desktop to the front without any foreground event.
         let front = desktop::foreground_window();
         anchor.last_foreground = front.0 as isize;
         anchor.desktop_front = anchor.is_desktop_window(front);
-        let cls = desktop::class_name(desktop::root_ancestor(front));
-        if anchor.follows_desktop_clicks(front) {
-            tracing::info!(
-                class = %cls,
-                "following the desktop's clicks from the start"
-            );
-            anchor.set_raw_input_sink(true);
-        } else {
-            tracing::info!(
-                class = %cls,
-                "another window in front at start; the desktop's clicks are followed once it is in front"
-            );
-        }
+        // A press on exposed desktop can precede its foreground notification or occur without
+        // one. Keep receiving input and use the window at the press to decide where it belongs.
+        anchor.set_raw_input_sink(true);
         anchor
             .sentinel
             .set_coalescable_timer(TIMER_ANCHOR_CHECK, 2000, 1000);
@@ -1047,36 +1198,6 @@ impl DesktopAnchor {
         if self.hover_front.is_some_and(|(f, _)| f == hwnd) {
             self.clear_hover_front();
         }
-    }
-
-    /// Windows 10, a virtual-desktop switch seen by the foreground poll: the desktop's clicks are
-    /// followed now (the raw-input sink, which takes only presses on the bare desktop), so the
-    /// click that brings the desktop to the front counts for a double-click, until another window
-    /// comes to the front (`on_foreground`).
-    fn follow_desktop_after_switch(&mut self) {
-        let front = desktop::foreground_window();
-        let root = desktop::root_ancestor(front);
-        let cls = desktop::class_name(root);
-        self.last_foreground = front.0 as isize;
-        // An ordinary program in front (Windows gave it the new desktop's foreground): its
-        // clicks are the program's, and a click on the desktop brings the desktop to the front
-        // with an event, as without a switch.
-        let program = !front.0.is_null()
-            && !self.is_desktop_window(front)
-            && !is_taskbar(&cls)
-            && desktop::window_pid(root) != std::process::id();
-        tracing::info!(
-            class = %cls,
-            following = self.quick.sink_registered,
-            program,
-            "virtual desktop switch seen by the foreground poll"
-        );
-        if program || self.quick.sink_registered {
-            return;
-        }
-        self.set_raw_input_sink(true);
-        self.sentinel
-            .set_timer(TIMER_SWITCH_FOLLOW_END, SWITCH_FOLLOW_MS);
     }
 
     /// Marks a fence window as belonging to other virtual desktops (`FenceWindow` hides it).
@@ -1569,37 +1690,6 @@ impl DesktopAnchor {
             && desktop::window_pid(root) == desktop::window_pid(desktop::shell_window())
     }
 
-    /// Is `hwnd`'s root window Explorer's taskbar (on any monitor)?
-    fn is_taskbar(&self, hwnd: HWND) -> bool {
-        if hwnd.0.is_null() {
-            return false;
-        }
-        let root = desktop::root_ancestor(hwnd);
-        let cls = desktop::class_name(root);
-        (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
-            && desktop::window_pid(root) == desktop::window_pid(desktop::shell_window())
-    }
-
-    /// The desktop's clicks are followed (the raw input sink is on) while the desktop, the
-    /// taskbar or no window at all is in front. From the last two a click brings the desktop to
-    /// the front without a foreground event (sign-in, the end of a process whose window was in
-    /// front), so waiting for that event lost the double-click. Windows 10 often reports no
-    /// event for a click on the desktop from any window (an app that opened at sign-in, a
-    /// virtual desktop switch): there they are followed all the time. The sink takes only
-    /// presses on the bare desktop (`begin_marquee`); it costs one message per pointer report,
-    /// about 22 us on Server 2022 and 1.8 us on Server 2025 (GitHub #251: 1.2 to 2.8 % of a core
-    /// at 1,000 reports a second). Following them only while the desktop, the taskbar or no
-    /// window is in front was tried (2026-11-22): every case in PF-Win10 worked as before but the
-    /// one at sign-in, where the click on the desktop from the window that opened then (Notepad
-    /// from the Startup folder, then Windows' Copilot) came without an event and the poll found
-    /// the desktop in front only after that press: the first double-click was lost.
-    fn follows_desktop_clicks(&self, hwnd: HWND) -> bool {
-        self.generation == Generation::Legacy
-            || hwnd.0.is_null()
-            || self.is_desktop_window(hwnd)
-            || self.is_taskbar(hwnd)
-    }
-
     /// One of our fences, popups (rename, notice) or menus: show desktop goes on while it is in
     /// front. Settings and the dialogs of this process (Explorer's Properties, a confirmation)
     /// end it like any app's window, or the floating fences would cover them.
@@ -1878,6 +1968,10 @@ impl DesktopAnchor {
     }
 
     pub fn on_foreground(&mut self, hwnd: HWND) {
+        self.on_foreground_event(hwnd, None);
+    }
+
+    fn on_foreground_event(&mut self, hwnd: HWND, time: Option<u32>) {
         self.last_foreground = hwnd.0 as isize;
         self.last_foreground_at = Instant::now();
         self.fences_follow_flyout("foreground event");
@@ -1934,7 +2028,6 @@ impl DesktopAnchor {
             return;
         }
         let is_desktop = self.is_desktop_window(hwnd);
-        let follow = self.follows_desktop_clicks(hwnd);
         let raised = Self::desktop_is_raised_over_us(self.host);
         let held = window::primary_button_down_async();
         let back_to = self.fence_after_dialog(held);
@@ -1944,9 +2037,7 @@ impl DesktopAnchor {
             self.sentinel
                 .set_timer(TIMER_FOREGROUND_AFTER_SWITCH, AFTER_SWITCH_LOOK_MS);
         }
-        // Only the changes to and from the desktop, once each: they say what was in front and
-        // whether the desktop's clicks (quick hide, marquee) are followed. Leaving the desktop,
-        // the line also counts what raw input reported since the last such line.
+        // Count the mouse reports between foreground transitions for the log.
         if is_desktop != self.desktop_front {
             self.desktop_front = is_desktop;
             let button_down = window::primary_button_down_async();
@@ -1965,7 +2056,6 @@ impl DesktopAnchor {
                 tracing::info!(
                     class = %cls,
                     desktop = is_desktop,
-                    follow,
                     raised,
                     button_down,
                     ?pt,
@@ -1985,45 +2075,46 @@ impl DesktopAnchor {
             if let Some(callback) = self.on_desktop_front.as_ref() {
                 callback();
             }
-            let sink_was_on = self.quick.sink_registered;
-            self.set_raw_input_sink(true);
-            let pt = window::cursor_pos();
-            self.quick
-                .desktop_activated(sink_was_on, held, Instant::now(), pt);
-            // The press that activated the desktop reached Explorer before the sink existed: a
-            // drag it starts still draws a marquee (from where the pointer is now). A press the
-            // sink already took keeps its own point: this event can come 200 ms into the drag,
-            // and starting again there moved the rectangle's corner (0.5.1 release test).
-            // Activated any other way, the desktop ends the fence selection like a click on it
-            // does, unless a dialog opened from a fence just closed (the fence takes it back below).
-            if held {
-                if self.quick.marquee_origin.is_none() {
-                    self.press_at(pt, Instant::now(), true);
+            let finished = self.quick.finished_before_activation(time);
+            let front_is_desktop = self.is_desktop_window(desktop::foreground_window());
+            if front_is_desktop {
+                if held {
+                    self.take_unseen_desktop_press(finished);
                 }
-            } else if back_to.is_none() {
-                // The event is handled a moment after it happened. A fence that took the
-                // foreground from the desktop meanwhile (files let go beside it: Explorer's
-                // desktop took the drop, the fence the keyboard) keeps its selection: the
-                // desktop is not in front any more, and nobody clicked it.
-                if self.is_desktop_window(desktop::foreground_window()) {
-                    self.emit_marquee(MarqueeEvent::Pressed {
-                        additive: additive_modifier(),
-                        invert: invert_modifier(),
-                    });
-                } else {
-                    tracing::debug!(
-                        "the desktop's foreground event came after another window took the foreground: no selection is ended"
-                    );
-                }
+                self.set_raw_input_sink(true);
             }
-        } else {
-            self.set_raw_input_sink(follow);
-            self.quick.pending_click = None;
-            if self.quick.marquee_origin.take().is_some()
-                && std::mem::take(&mut self.quick.marquee_live)
+            // Keyboard activation clears selection. A delayed activation must leave the mouse
+            // gesture alone, including one that already selected files at release.
+            if front_is_desktop
+                && !held
+                && !finished
+                && back_to.is_none()
+                && self.quick.marquee_origin.is_none()
+                && self.quick.press_out.is_none()
             {
+                self.emit_marquee(MarqueeEvent::Pressed {
+                    additive: additive_modifier(),
+                    invert: invert_modifier(),
+                });
+            }
+        } else if !hwnd.0.is_null()
+            && desktop::foreground_window() == hwnd
+            && !time
+                .zip(self.quick.last_primary_press)
+                .is_some_and(|(event, press)| !follows_press(event, press))
+        {
+            self.quick.marquee_finished_on_activation = false;
+            self.quick.pending_click = None;
+            self.quick.pending_toggle = None;
+            self.quick.toggle_held = false;
+            self.sentinel.kill_timer(TIMER_QUICKHIDE);
+            self.quick.press_out = None;
+            self.quick.held_reports.clear();
+            if self.quick.marquee_origin.take().is_some() {
                 self.sentinel.kill_timer(TIMER_MARQUEE_WATCH);
-                self.emit_marquee(MarqueeEvent::Cancelled);
+                if std::mem::take(&mut self.quick.marquee_live) {
+                    self.emit_marquee(MarqueeEvent::Cancelled);
+                }
             }
         }
 
@@ -2434,111 +2525,85 @@ impl DesktopAnchor {
         }
     }
 
-    /// `WM_INPUT` on the sentinel: left button down/up on the bare desktop drive quick hide
-    /// (double-click) and the marquee (fence selection / new fence); moves in between draw it.
-    fn on_raw_input(&mut self, lparam: isize) {
-        self.quick.seen.inputs += 1;
-        let Some(buttons) = rawinput::mouse_buttons_from_wm_input(lparam) else {
-            let error = std::io::Error::last_os_error();
-            self.quick.seen.unreadable += 1;
-            // Once per stay of the desktop in front: a broken read would repeat on every move.
-            if self.quick.seen.unreadable == 1 {
-                tracing::debug!(%error, "raw input without readable mouse data");
+    fn tracks_mouse_motion(&self) -> bool {
+        self.quick.marquee_origin.is_some()
+            || self.quick.tracks_pending_click()
+            || self.quick.pending_toggle.is_some()
+            || self.quick.press_out.is_some()
+    }
+
+    fn on_mouse_message(&mut self, message: MouseMessage) {
+        let mut input = match message {
+            MouseMessage::IconHovered(ask, item) => {
+                self.on_press_place_answer(ask, item);
+                return;
             }
-            return;
+            MouseMessage::IconsSelected(ask, count) => {
+                self.on_icon_selected_answer(ask, count);
+                return;
+            }
+            MouseMessage::IdleMotion => {
+                self.quick.seen.inputs += 1;
+                return;
+            }
+            MouseMessage::Unreadable => {
+                self.quick.seen.inputs += 1;
+                self.quick.seen.unreadable += 1;
+                if self.quick.seen.unreadable == 1 {
+                    tracing::debug!("raw input without readable mouse data");
+                }
+                return;
+            }
+            MouseMessage::Input(input) => input,
         };
-        if buttons.left_down {
-            self.quick.seen.presses += 1;
+        self.quick.seen.inputs += 1;
+        if let DesktopInput::Button(buttons) = &mut input {
+            self.quick.seen.presses += u32::from(buttons.left_down);
+            self.quick.note_primary_buttons(buttons);
+            if !buttons.left_down && !buttons.left_up && !buttons.right_up {
+                return;
+            }
         }
-        // A press waits for Explorer's word on its place: what the buttons do meanwhile is
-        // carried out behind it, in order. Moves need nothing: the rectangle begins at the
-        // next move once the press is settled, or at the release (`on_button_report`).
-        // (An answer that never came, because this handler could not be entered when it was
-        // posted, counts as none after half a second.)
         if let Some(press) = &self.quick.press_out
-            && press.at.elapsed() > PRESS_ANSWER_LIMIT
+            && press.asked_at.elapsed() > PRESS_ANSWER_LIMIT
         {
             let ask = press.ask;
             tracing::info!(
                 ask,
-                "desktop press: no word of Explorer's answer on its place came; it counts as none"
+                "desktop press: no word of Explorer's answer on its place came"
             );
             self.on_press_place_answer(ask, -2);
         }
         if self.quick.press_out.is_some() {
-            if buttons.left_down || buttons.left_up || buttons.right_up {
-                self.quick.held_reports.push(HeldReport {
-                    left_down: buttons.left_down,
-                    left_up: buttons.left_up,
-                    right_up: buttons.right_up,
-                    pt: window::cursor_pos(),
-                    at: Instant::now(),
-                });
+            // Preserve a threshold crossing even if the pointer returns before the reply.
+            // Consecutive moves can share one entry. Button boundaries stay in order.
+            if let DesktopInput::Motion(motion) = input
+                && let Some(DesktopInput::Motion(previous)) = self.quick.held_reports.last_mut()
+            {
+                previous.include(motion);
+            } else {
+                self.quick.held_reports.push(input);
             }
-            return;
+        } else {
+            self.on_desktop_input(input);
         }
-        if !buttons.left_down && !buttons.left_up && !buttons.right_up {
-            // Windows hands out the raw report before it has moved the pointer: asked here,
-            // the pointer is still where the report before put it, so the rectangle stands
-            // one report behind. That is 1 to 8 ms with a mouse. A source that reports every
-            // 25 to 31 ms (a remote session, the test box) made the rectangle begin one step
-            // late and run a step behind the pointer (stress round, perf-01 and motion-12):
-            // such a report names its place itself, and the rectangle goes there.
-            self.track_marquee(buttons.moved_to.map(|(x, y)| POINT { x, y }));
-            return;
-        }
-        let report = HeldReport {
-            left_down: buttons.left_down,
-            left_up: buttons.left_up,
-            right_up: buttons.right_up,
-            pt: window::cursor_pos(),
-            at: Instant::now(),
-        };
-        self.on_button_report(&report, false);
     }
 
-    /// A report of the left button going down or up, or the right one going up, on the
-    /// desktop. `held`: it waited behind a press whose place Explorer was asked about.
-    fn on_button_report(&mut self, buttons: &HeldReport, held: bool) {
-        if buttons.right_up {
-            self.on_desktop_menu_button_up();
-        }
-        if !buttons.left_down && !buttons.left_up {
-            if !held {
-                self.track_marquee(None);
-            }
-            return;
-        }
-        if buttons.left_up {
-            // The moves of a rectangle drawn while its press waited for Explorer were not
-            // followed: it begins here, from the press to where the button came up.
-            if held
-                && !self.quick.marquee_live
-                && let Some(origin) = self.quick.marquee_origin
-            {
-                let (sx, sy) = window::drag_threshold();
-                if (buttons.pt.x - origin.x).abs() > sx || (buttons.pt.y - origin.y).abs() > sy {
-                    tracing::debug!(?origin, pt = ?buttons.pt, "desktop marquee begins at its release: its press waited for Explorer");
-                    self.quick.marquee_live = true;
-                    self.report_marquee(origin, buttons.pt);
+    fn on_desktop_input(&mut self, input: DesktopInput) {
+        match input {
+            DesktopInput::Motion(motion) => self.track_marquee(motion),
+            DesktopInput::Button(buttons) => {
+                if buttons.right_up {
+                    self.on_desktop_menu_button_up(buttons.pt);
                 }
-            }
-            self.on_desktop_button_up(held.then_some(buttons.pt));
-            // Second click of the double-click released without dragging: toggle now rather
-            // than 300 ms later (TIMER_QUICKHIDE stays armed as the fallback for a lost up).
-            if let Some(origin) = self.quick.pending_toggle.take() {
-                self.sentinel.kill_timer(TIMER_QUICKHIDE);
-                if self.quick_hide_drag_started(origin) {
-                    tracing::debug!("quick hide cancelled (drag/marquee started)");
-                } else {
-                    self.toggle_unless_icon();
+                if buttons.left_up {
+                    self.on_desktop_button_up(buttons.pt, buttons.time);
+                }
+                if buttons.left_down {
+                    self.press_at(buttons.pt, instant_at_tick(buttons.time), false);
                 }
             }
         }
-        if !buttons.left_down {
-            return;
-        }
-        self.press_at(buttons.pt, buttons.at, false);
     }
 
     /// A left press on the desktop at `pt`: carried out now, or when Explorer has said whether
@@ -2555,17 +2620,21 @@ impl DesktopAnchor {
         // On Explorer's list of desktop icons (they show): Explorer says whether the press is
         // on an icon. Asked on a thread: on this one the question stood for up to 200 ms at
         // every press while Explorer's desktop thread was busy.
-        if self.press_place(hit).is_none() && desktop::class_name(hit) == "SysListView32" {
+        let query_icon =
+            self.press_place(hit).is_none() && desktop::class_name(hit) == "SysListView32";
+        if query_icon {
             self.quick.press_asks += 1;
             let ask = self.quick.press_asks;
             if shell_icons::ask_desktop_icon_hovered(
                 hit,
+                pt,
                 self.sentinel.hwnd(),
                 WM_ICON_HOVERED,
                 ask,
             ) {
                 self.quick.press_out = Some(HeldPress {
                     ask,
+                    asked_at: Instant::now(),
                     pt,
                     at,
                     marquee_only,
@@ -2573,18 +2642,19 @@ impl DesktopAnchor {
                 return;
             }
         }
-        self.press_settled(pt, at, marquee_only, on_icon(hit));
+        // If the query thread could not start, treat it as no answer, just as on timeout.
+        self.press_settled(pt, at, marquee_only, query_icon);
     }
 
     fn press_settled(&mut self, pt: POINT, at: Instant, marquee_only: bool, on_icon: bool) {
         if !marquee_only {
             self.press_on_desktop(pt, at, on_icon);
         } else if self.begin_marquee(pt, on_icon) {
-            self.track_marquee(None);
+            self.track_marquee(DesktopMotion::at(window::cursor_pos()));
         }
     }
 
-    /// Explorer's answer to the question of a press (`item`: the icon under the pointer, -1
+    /// Explorer's answer to the question of a press (`item`: the icon at the saved press point, -1
     /// for none, -2 for no answer within 200 ms, which counts as an icon, as it did when this
     /// thread waited: nothing begins on a desktop that does not answer). The press is carried
     /// out, then the button reports that waited behind it.
@@ -2593,7 +2663,7 @@ impl DesktopAnchor {
             tracing::debug!(ask, item, "an answer about a press that nothing waits for");
             return;
         };
-        let waited_ms = press.at.elapsed().as_millis() as u64;
+        let waited_ms = press.asked_at.elapsed().as_millis() as u64;
         let held = std::mem::take(&mut self.quick.held_reports);
         if waited_ms >= 20 || !held.is_empty() {
             tracing::info!(
@@ -2606,7 +2676,7 @@ impl DesktopAnchor {
         self.press_settled(press.pt, press.at, press.marquee_only, item != -1);
         let mut held = held.into_iter();
         while let Some(report) = held.next() {
-            self.on_button_report(&report, true);
+            self.on_desktop_input(report);
             // A press among them that Explorer is asked about in its turn: the rest waits on.
             if self.quick.press_out.is_some() {
                 self.quick.held_reports.extend(held);
@@ -2645,14 +2715,13 @@ impl DesktopAnchor {
     /// The right button came up: on the bare desktop Windows opens its menu there, and what its
     /// 新建 and 粘贴 make goes to that spot on a Windows desktop (#238). The App keeps the point
     /// for the next new icons of 「桌面」 when it places them freely.
-    fn on_desktop_menu_button_up(&mut self) {
+    fn on_desktop_menu_button_up(&mut self, pt: POINT) {
         // With Windows' own icons shown 「桌面」 does not arrange like the desktop, and asking
         // Explorer which icon is under the pointer (up to 200 ms) would come just as it builds
         // its menu.
         if !shell_icons::desktop_icons_hidden() {
             return;
         }
-        let pt = window::cursor_pos();
         let hit = desktop::window_from_point(pt.x, pt.y);
         let root = desktop::root_ancestor(hit);
         // Windows' icons are hidden here, so none can be under the pointer.
@@ -2694,20 +2763,19 @@ impl DesktopAnchor {
         self.foreign_desktop_hits.push(class);
     }
 
-    /// No window is in front any more and the button is down: a press on the desktop that
-    /// Explorer took without bringing the desktop to the front. It does that where one of
-    /// Windows' own icons stands, also while we keep them hidden: the program that was in
-    /// front loses the foreground, no window gets it and no event tells. The press did
-    /// nothing then, no rectangle and no first click of a double-click; the next one worked.
-    /// The poll that finds it comes up to 0.3 s into the drag, so the rectangle starts where
-    /// the pointer set off (`drag_start`), as it does for a press the sink saw.
-    fn take_unseen_desktop_press(&mut self) {
-        if !window::primary_button_down_async() || self.quick.marquee_origin.is_some() {
+    /// Recover a press the raw input handler has yet to see, even if its sink is registered.
+    /// The cursor may have moved before the foreground callback or poll. Use its history.
+    fn take_unseen_desktop_press(&mut self, finished: bool) {
+        if !self
+            .quick
+            .needs_desktop_press_recovery(window::primary_button_down_async(), finished)
+        {
             return;
         }
+        let recovered_at = window::tick_count();
         let pt = window::cursor_pos();
         let (history, beside) = window::pointer_history(pt);
-        let set_off = drag_start(&history, window::tick_count()).unwrap_or(pt);
+        let set_off = drag_start(&history, recovered_at).unwrap_or(pt);
         // A pointer that came from another program's window and was pressed on the desktop
         // right away set off over that window: no press on the desktop was there. The press
         // is where the pointer is. (The first click of a double-click was noted at the place
@@ -2719,17 +2787,21 @@ impl DesktopAnchor {
         } else {
             set_off
         };
-        self.quick
-            .desktop_activated(false, true, Instant::now(), from);
+        let at = Instant::now();
+        self.quick.recovered_press_at = Some(recovered_at);
+        let marquee_only = !self.quick.sink_registered;
+        if marquee_only {
+            self.quick.remember_recovered_press(at, from);
+        }
         tracing::info!(
             ?from,
             ?set_off,
             ?pt,
             reports = history.len(),
             ?beside,
-            "the button is down and no window is in front: a press the desktop took without coming to the front"
+            "the button is down before its raw input arrived: recovering a desktop press"
         );
-        self.press_at(from, Instant::now(), true);
+        self.press_at(from, at, marquee_only);
     }
 
     /// The left button is down at `pt`. On the bare desktop (not over one of our windows or one
@@ -2784,6 +2856,8 @@ impl DesktopAnchor {
             self.quick.marquee_origin = Some(pt);
             self.quick.marquee_live = false;
             self.quick.marquee_last = None;
+            self.sentinel
+                .set_timer(TIMER_MARQUEE_WATCH, MARQUEE_WATCH_MS);
             self.emit_marquee(MarqueeEvent::Pressed {
                 additive: additive_modifier(),
                 invert: invert_modifier(),
@@ -2794,12 +2868,7 @@ impl DesktopAnchor {
 
     /// The Windows icons show and one of them is selected: the double-click just seen was on
     /// that icon. Its first click selected it, and a click on the bare desktop selects none.
-    /// `on_icon` does not catch every press on an icon: Explorer's list view marks the icon
-    /// under the pointer when the pointer moves onto it, drops the mark when a window comes
-    /// over the pointer, and does not set it again when that window goes away (closed, or
-    /// show desktop) while the pointer rests where it was. A double-click on the icon then
-    /// passed as one on the bare desktop and hid every fence (measured on Windows 10 19045
-    /// and Windows 11 26300).
+    /// Windows' selected-icon check is an additional guard against a quick hide on an icon.
     ///
     /// Explorer is asked on a thread (`shell_icons::ask_desktop_selected_count`): on this one
     /// the question stood for up to 200 ms while Explorer's desktop thread was busy. The
@@ -2866,35 +2935,37 @@ impl DesktopAnchor {
         }
     }
 
-    /// The pointer moved with the button down since a press on the bare desktop: past the drag
-    /// threshold the marquee is live and reported on every move.
-    fn track_marquee(&mut self, at: Option<POINT>) {
+    /// Mouse reports arrive in order, even when the physical button is already up.
+    fn track_marquee(&mut self, motion: DesktopMotion) {
+        self.quick.track_pending_click(motion);
+        if self
+            .quick
+            .pending_toggle
+            .is_some_and(|origin| motion.crossed(origin))
+        {
+            self.quick.pending_toggle = None;
+            self.sentinel.kill_timer(TIMER_QUICKHIDE);
+        }
         let Some(origin) = self.quick.marquee_origin else {
             return;
         };
-        if !window::primary_button_down_async() {
-            // The release went unseen: finish the marquee here.
-            self.on_desktop_button_up(None);
-            return;
-        }
-        let pt = at.unwrap_or_else(window::cursor_pos);
+        let pt = motion.last;
         if !self.quick.marquee_live {
-            let (sx, sy) = window::drag_threshold();
-            if (pt.x - origin.x).abs() <= sx && (pt.y - origin.y).abs() <= sy {
+            if !motion.crossed(origin) {
                 return;
             }
             self.quick.marquee_live = true;
             self.quick.marquee_reported = None;
+            self.quick.pending_click = None;
+            self.quick.pending_toggle = None;
+            self.sentinel.kill_timer(TIMER_QUICKHIDE);
             tracing::debug!(
                 ?origin,
                 ?pt,
-                from_report = at.is_some(),
                 "desktop marquee begins: the pointer is past the drag threshold"
             );
             // An Esc from before the drag is forgotten: only one pressed from now on counts.
             window::key_pressed_async(msg::VK_ESCAPE);
-            self.sentinel
-                .set_timer(TIMER_MARQUEE_WATCH, MARQUEE_WATCH_MS);
         }
         // A mouse that reports 1000 times a second had the rectangle redrawn for every report
         // (two thirds of a core for as long as it was drawn). A report skipped here is made
@@ -2919,36 +2990,41 @@ impl DesktopAnchor {
         self.emit_marquee(MarqueeEvent::Moved(marquee_rect(origin, pt)));
     }
 
-    /// Left button released after a drag that started on the bare desktop: the fences the
-    /// marquee touches are selected, or a large enough one that touches none offers a new
-    /// fence there (the App decides).
-    fn on_desktop_button_up(&mut self, end: Option<POINT>) {
-        let Some(origin) = self.quick.marquee_origin.take() else {
-            return;
-        };
-        if !std::mem::take(&mut self.quick.marquee_live) {
-            return;
+    /// The release can complete a drag even if no motion report was handled before it.
+    fn on_desktop_button_up(&mut self, end: POINT, time: u32) {
+        if let Some(origin) = self.quick.marquee_origin {
+            self.track_marquee(DesktopMotion::at(end));
+            self.quick.marquee_origin = None;
+            self.sentinel.kill_timer(TIMER_MARQUEE_WATCH);
+            if std::mem::take(&mut self.quick.marquee_live) {
+                self.quick.record_marquee_release(
+                    time,
+                    !self.desktop_front && self.is_desktop_window(desktop::foreground_window()),
+                );
+                let rect = marquee_rect(origin, end);
+                tracing::info!(?rect, "desktop marquee");
+                self.emit_marquee(MarqueeEvent::Released(rect));
+            }
         }
-        self.sentinel.kill_timer(TIMER_MARQUEE_WATCH);
-        // `end`: where the button came up, for a release that waited behind its press.
-        let rect = marquee_rect(origin, end.unwrap_or_else(window::cursor_pos));
-        tracing::info!(?rect, "desktop marquee");
-        if rect.right - rect.left >= MARQUEE_MIN_PX && rect.bottom - rect.top >= MARQUEE_MIN_PX {
-            // A marquee that began with the second click of a double-click is not a quick hide.
-            self.quick.pending_toggle = None;
+        self.quick.release_pending_click(end);
+        // Quick hide fires on the release of a double-click. The timer covers a lost release.
+        if let Some(origin) = self.quick.pending_toggle.take() {
             self.sentinel.kill_timer(TIMER_QUICKHIDE);
+            if past_drag_threshold(origin, end) {
+                tracing::debug!("quick hide cancelled (drag/marquee started)");
+            } else {
+                self.toggle_unless_icon();
+            }
         }
-        self.emit_marquee(MarqueeEvent::Released(rect));
     }
 
-    /// `TIMER_MARQUEE_WATCH`, while a rectangle is drawn: Esc ends it. Explorer's own rectangle
-    /// goes at Esc; ours went on growing and offered a new fence at the release.
+    /// A timer is delivered after waiting input messages, so it can also recover a missed up.
     fn watch_marquee(&mut self) {
-        if !self.quick.marquee_live {
+        if self.quick.marquee_origin.is_none() {
             self.sentinel.kill_timer(TIMER_MARQUEE_WATCH);
             return;
         }
-        if window::key_pressed_async(msg::VK_ESCAPE) {
+        if self.quick.marquee_live && window::key_pressed_async(msg::VK_ESCAPE) {
             self.sentinel.kill_timer(TIMER_MARQUEE_WATCH);
             let origin = self.quick.marquee_origin.take();
             self.quick.marquee_live = false;
@@ -2957,9 +3033,12 @@ impl DesktopAnchor {
                 "desktop marquee ended by Esc; the rest of this drag draws nothing"
             );
             self.emit_marquee(MarqueeEvent::Escaped);
-        } else if let Some(origin) = self.quick.marquee_origin {
-            // Where the pointer came to rest after a report that was skipped.
-            self.report_marquee(origin, window::cursor_pos());
+        } else if !window::primary_button_down_async() {
+            self.quick.raw_primary_held = false;
+            self.quick.recovered_press_at = None;
+            self.on_desktop_button_up(window::cursor_pos(), window::tick_count());
+        } else {
+            self.track_marquee(DesktopMotion::at(window::cursor_pos()));
         }
     }
 
@@ -2967,14 +3046,6 @@ impl DesktopAnchor {
         if let Some(cb) = self.on_marquee.as_ref() {
             cb(event);
         }
-    }
-
-    /// The pointer left the double-click spot (twice the drag threshold) since the second
-    /// click: the user is dragging a marquee, not asking for a quick hide.
-    fn quick_hide_drag_started(&self, origin: POINT) -> bool {
-        let now = window::cursor_pos();
-        let (sx, sy) = window::drag_threshold();
-        (now.x - origin.x).abs() > sx * 2 || (now.y - origin.y).abs() > sy * 2
     }
 
     pub fn fences_hidden(&self) -> bool {
@@ -3515,35 +3586,29 @@ impl DesktopAnchor {
                 if self.show_desktop_active && self.behavior == ShowDesktopBehavior::KeepVisible {
                     self.ensure_anchored("show desktop poll");
                 }
-                // Windows 10 reports no foreground change when Win+Ctrl+Left/Right shows another
-                // virtual desktop, and the desktop comes to the front only with the first click on
-                // it: that click went unseen and the first double-click hid nothing. The current
-                // desktop is one registry read, so the poll notices the switch itself.
+                // A virtual desktop switch can happen without a foreground event. End hover
+                // on the old desktop when the current desktop ID changes.
                 let current = pecofence_platform::wallpaper::desktop_id();
                 if current != self.poll_desktop {
-                    let before = std::mem::replace(&mut self.poll_desktop, current);
+                    self.poll_desktop = current;
                     if let Some((fence, _)) = self.hover_front {
                         self.end_hover_front(fence);
                     }
-                    if before.is_some() && current.is_some() {
-                        self.follow_desktop_after_switch();
-                    }
                 }
                 let front = desktop::foreground_window();
+                if !self.quick.sink_registered {
+                    if front.0.is_null() || self.is_desktop_window(front) {
+                        self.take_unseen_desktop_press(self.quick.marquee_finished_on_activation);
+                    }
+                    self.set_raw_input_sink(true);
+                }
                 if front.0 as isize == self.last_foreground {
                     return;
                 }
                 // A change that came without an event: a window of our own in front, or none.
                 self.fences_follow_flyout("foreground poll");
                 if front.0.is_null() {
-                    // No window in front (a window closed, nothing else was activated): the
-                    // click that brings the desktop back may come without an event.
                     self.last_foreground = 0;
-                    if !self.quick.sink_registered {
-                        tracing::info!("no window in front; following the desktop's clicks");
-                        self.set_raw_input_sink(true);
-                        self.take_unseen_desktop_press();
-                    }
                     return;
                 }
                 // Our own windows (Peek's dimmer and search box, Settings) are not reported by the
@@ -3570,12 +3635,8 @@ impl DesktopAnchor {
                     }
                     return;
                 }
-                // Only what the hook missed and matters: the desktop in front or gone from it, or
-                // the taskbar (the desktop's clicks are followed then). Other changes come as
-                // events.
-                if self.is_desktop_window(front) != self.desktop_front
-                    || self.follows_desktop_clicks(front) != self.quick.sink_registered
-                {
+                // Other foreground changes are normally reported by the hook.
+                if self.is_desktop_window(front) != self.desktop_front {
                     let cls = desktop::class_name(desktop::root_ancestor(front));
                     tracing::info!(
                         class = %cls,
@@ -3586,25 +3647,12 @@ impl DesktopAnchor {
                     self.last_foreground = front.0 as isize;
                 }
             }
-            TIMER_SWITCH_FOLLOW_END => {
-                self.sentinel.kill_timer(TIMER_SWITCH_FOLLOW_END);
-                let front = desktop::foreground_window();
-                if self.quick.sink_registered && !self.follows_desktop_clicks(front) {
-                    let cls = desktop::class_name(desktop::root_ancestor(front));
-                    tracing::info!(
-                        class = %cls,
-                        "the desktop did not come to the front after the switch; its clicks are no longer followed"
-                    );
-                    self.set_raw_input_sink(false);
-                }
-            }
             TIMER_FOREGROUND_AFTER_SWITCH => {
                 let front = desktop::foreground_window();
                 self.switch_looks = self.switch_looks.saturating_sub(1);
                 let missed = !front.0.is_null()
                     && front.0 as isize != self.last_foreground
-                    && (self.is_desktop_window(front) != self.desktop_front
-                        || self.follows_desktop_clicks(front) != self.quick.sink_registered);
+                    && self.is_desktop_window(front) != self.desktop_front;
                 if missed || self.switch_looks == 0 {
                     self.sentinel.kill_timer(TIMER_FOREGROUND_AFTER_SWITCH);
                 }
@@ -3624,10 +3672,13 @@ impl DesktopAnchor {
             }
             TIMER_FOREGROUND_LATER => {
                 self.sentinel.kill_timer(TIMER_FOREGROUND_LATER);
+                let Some((hwnd, time)) = self.deferred_foreground.take() else {
+                    return;
+                };
                 let front = desktop::foreground_window();
                 let cls = desktop::class_name(desktop::root_ancestor(front));
                 tracing::info!(class = %cls, "foreground change handled after the anchor was busy");
-                self.on_foreground(front);
+                self.on_foreground_event(front, (front == hwnd).then_some(time));
             }
             TIMER_RETRY => {
                 self.sentinel.kill_timer(TIMER_RETRY);
@@ -3642,8 +3693,8 @@ impl DesktopAnchor {
             TIMER_QUICKHIDE => {
                 self.sentinel.kill_timer(TIMER_QUICKHIDE);
                 if let Some(origin) = self.quick.pending_toggle.take() {
-                    let moved = self.quick_hide_drag_started(origin);
-                    let still_down = window::key_down(msg::VK_LBUTTON);
+                    let moved = past_drag_threshold(origin, window::cursor_pos());
+                    let still_down = window::primary_button_down_async();
                     if moved || still_down {
                         tracing::debug!("quick hide cancelled (drag/marquee started)");
                     } else {
@@ -3848,7 +3899,6 @@ mod tests {
         // desktop or on 刷新 brings the desktop back, and raw input reports that click as well.
         let t = Instant::now();
         let mut q = QuickHide::default();
-        q.desktop_activated(true, true, t, pt(700, 560));
         assert_eq!(q.desktop_press(ms(t, 2), pt(700, 560), 500, (2, 2)), None);
         // A real second click still makes it a double-click.
         assert_eq!(
@@ -3864,7 +3914,7 @@ mod tests {
         // Another program was in front (sink off): raw input never reports that press.
         let t = Instant::now();
         let mut q = QuickHide::default();
-        q.desktop_activated(false, true, t, pt(300, 420));
+        q.remember_recovered_press(t, pt(300, 420));
         assert_eq!(
             q.desktop_press(ms(t, 150), pt(300, 421), 500, (2, 2)),
             Some((150, pt(300, 420)))
@@ -3877,8 +3927,160 @@ mod tests {
         // up when the desktop comes back. A click there right after is a single click.
         let t = Instant::now();
         let mut q = QuickHide::default();
-        q.desktop_activated(false, false, t, pt(390, 204));
+        assert!(!q.needs_desktop_press_recovery(false, false));
         assert_eq!(q.desktop_press(ms(t, 120), pt(390, 204), 500, (2, 2)), None);
+    }
+
+    #[test]
+    fn late_foreground_events_do_not_supersede_a_newer_press() {
+        assert!(!follows_press(175, 180));
+        assert!(!follows_press(180, 180));
+        assert!(follows_press(181, 180));
+        assert!(!follows_press(u32::MAX, 2));
+        assert!(follows_press(2, u32::MAX));
+    }
+
+    #[test]
+    fn foreground_recovers_a_held_press_before_raw_input_even_with_the_sink_on() {
+        let mut q = QuickHide {
+            sink_registered: true,
+            ..Default::default()
+        };
+        assert!(q.needs_desktop_press_recovery(true, false));
+        q.recovered_press_at = Some(110);
+        q.marquee_origin = Some(pt(100, 100));
+        assert!(!q.needs_desktop_press_recovery(true, false));
+        let mut raw = HeldReport {
+            left_down: true,
+            left_up: false,
+            right_up: false,
+            pt: pt(220, 100),
+            time: 100,
+        };
+        q.note_primary_buttons(&mut raw);
+        assert!(
+            !raw.left_down,
+            "the late raw down would replace the recovered origin"
+        );
+        assert_eq!(q.marquee_origin, Some(pt(100, 100)));
+
+        raw.left_up = true;
+        raw.time = 120;
+        q.note_primary_buttons(&mut raw);
+        assert!(raw.left_up);
+        raw.left_up = false;
+        raw.left_down = true;
+        raw.time = 130;
+        q.note_primary_buttons(&mut raw);
+        assert!(raw.left_down, "the next press is independent");
+    }
+
+    #[test]
+    fn foreground_leaves_an_existing_or_finished_gesture_alone() {
+        let mut q = QuickHide {
+            marquee_origin: Some(pt(100, 100)),
+            ..Default::default()
+        };
+        assert!(!q.needs_desktop_press_recovery(true, false));
+        q.marquee_origin = None;
+        let mut raw = HeldReport {
+            left_down: true,
+            left_up: false,
+            right_up: false,
+            pt: pt(100, 100),
+            time: 100,
+        };
+        q.note_primary_buttons(&mut raw);
+        assert!(raw.left_down);
+        assert!(!q.needs_desktop_press_recovery(true, false));
+        q.raw_primary_held = false;
+        q.press_out = Some(HeldPress {
+            ask: 1,
+            asked_at: Instant::now(),
+            pt: pt(100, 100),
+            at: Instant::now(),
+            marquee_only: false,
+        });
+        assert!(!q.needs_desktop_press_recovery(true, false));
+        q.press_out = None;
+        q.record_marquee_release(120, true);
+        let finished = q.finished_before_activation(Some(110));
+        assert!(!q.needs_desktop_press_recovery(true, finished));
+        assert!(!q.needs_desktop_press_recovery(false, finished));
+    }
+
+    #[test]
+    fn late_desktop_activation_preserves_a_finished_marquee() {
+        let mut q = QuickHide::default();
+        q.record_marquee_release(120, true);
+        assert!(q.finished_before_activation(Some(110)));
+        q.record_marquee_release(180, false);
+        assert!(q.finished_before_activation(Some(160)));
+        assert!(q.finished_before_activation(Some(180)));
+        assert!(!q.finished_before_activation(Some(200)));
+    }
+
+    #[test]
+    fn a_poll_preserves_a_marquee_finished_before_activation() {
+        let mut q = QuickHide::default();
+        q.record_marquee_release(120, true);
+        assert!(q.finished_before_activation(None));
+        assert!(!q.finished_before_activation(None));
+    }
+
+    #[test]
+    fn a_hidden_fences_drag_that_returns_is_no_first_click() {
+        let t = Instant::now();
+        let origin = pt(100, 100);
+        let mut q = QuickHide {
+            fences_hidden: true,
+            ..Default::default()
+        };
+        let (sx, _) = window::drag_threshold();
+        assert_eq!(q.desktop_press(t, origin, 500, (2, 2)), None);
+        assert!(q.tracks_pending_click());
+        q.track_pending_click(DesktopMotion::at(pt(origin.x + sx + 1, origin.y)));
+        q.track_pending_click(DesktopMotion::at(origin));
+        q.release_pending_click(origin);
+        assert_eq!(q.desktop_press(ms(t, 150), origin, 500, (2, 2)), None);
+    }
+
+    #[test]
+    fn motion_after_a_single_click_release_preserves_the_candidate() {
+        let t = Instant::now();
+        let origin = pt(100, 100);
+        let mut q = QuickHide {
+            fences_hidden: true,
+            ..Default::default()
+        };
+        let (sx, _) = window::drag_threshold();
+        assert_eq!(q.desktop_press(t, origin, 500, (2, 2)), None);
+        q.release_pending_click(origin);
+        assert!(!q.tracks_pending_click());
+        q.track_pending_click(DesktopMotion::at(pt(origin.x + sx + 1, origin.y)));
+        assert_eq!(
+            q.desktop_press(ms(t, 150), origin, 500, (2, 2)),
+            Some((150, origin))
+        );
+    }
+
+    #[test]
+    fn motion_waiting_for_explorer_keeps_a_threshold_crossing_after_return() {
+        let origin = pt(10, 20);
+        let (sx, sy) = window::drag_threshold();
+        for far in [
+            pt(origin.x + sx + 1, origin.y),
+            pt(origin.x - sx - 1, origin.y),
+            pt(origin.x, origin.y + sy + 1),
+            pt(origin.x, origin.y - sy - 1),
+        ] {
+            let mut motion = DesktopMotion::at(origin);
+            assert!(!motion.crossed(origin));
+            motion.include(DesktopMotion::at(far));
+            motion.include(DesktopMotion::at(origin));
+            assert_eq!(motion.last, origin);
+            assert!(motion.crossed(origin));
+        }
     }
 
     #[test]
@@ -3912,12 +4114,6 @@ mod tests {
         old.push((9_400, pt(5, 5)));
         assert_eq!(drag_start(&old, now).map(|p| p.y), Some(300));
         assert_eq!(drag_start(&[], now), None);
-    }
-
-    #[test]
-    fn after_a_windows_10_switch_only_the_taskbar_counts_as_no_program_in_front() {
-        assert!(is_taskbar("Shell_TrayWnd") && is_taskbar("Shell_SecondaryTrayWnd"));
-        assert!(!is_taskbar("Notepad") && !is_taskbar("Progman") && !is_taskbar(""));
     }
 
     #[test]

@@ -1,9 +1,8 @@
-"""Check that every README translation mirrors the English README.
+"""Check the fork's README links and the translated PecoFence documentation.
 
-Verifies that each language has a README under docs/readme/, a hero image under
-docs/assets/, an eleven-entry language bar, the same number of headings, tables,
-images and <details> blocks as README.md, and that every relative link and
-in-page anchor resolves. Exit status is non-zero on any problem.
+Each translation under docs/readme/ must match the Chinese reference document's
+structure and include its corresponding hero image and language bar. Relative
+links and in-page anchors must resolve in the fork homepage and translations.
 """
 import re
 import sys
@@ -37,13 +36,14 @@ def check(path, expected_shape, hero, problems):
     text = path.read_text(encoding="utf-8")
     if text.startswith("﻿") or "\r" in text:
         problems.append(f"{path.name}: BOM or CRLF line endings")
-    if hero and f"hero-{hero}.png" not in text:
-        problems.append(f"{path.name}: does not reference hero-{hero}.png")
-    if text.count("&nbsp;·&nbsp;") < 12:
-        problems.append(f"{path.name}: language bar seems incomplete")
+    if hero:
+        if f"hero-{hero}.png" not in text:
+            problems.append(f"{path.name}: does not reference hero-{hero}.png")
+        if text.count("&nbsp;·&nbsp;") < 12:
+            problems.append(f"{path.name}: language bar seems incomplete")
     actual = shape(text)
     if expected_shape and actual != expected_shape:
-        problems.append(f"{path.name}: structure {actual} differs from README.md {expected_shape}")
+        problems.append(f"{path.name}: structure {actual} differs from README.zh-CN.md {expected_shape}")
     anchors = {anchor(h) for _, h in HEADING.findall(text)}
     for match in LINK.finditer(text):
         target = next(group for group in match.groups() if group)
@@ -66,14 +66,16 @@ def check(path, expected_shape, hero, problems):
 
 def main():
     problems = []
-    english = ROOT / "README.md"
-    expected = check(english, None, "en", problems)
+    check(ROOT / "README.md", None, None, problems)
+    expected = None
     for language in LANGUAGES:
         path = README_DIR / f"README.{language}.md"
         if not path.exists():
             problems.append(f"missing docs/readme/README.{language}.md")
             continue
-        check(path, expected, language, problems)
+        actual = check(path, expected, language, problems)
+        if language == "zh-CN":
+            expected = actual
         if not (ROOT / "docs/assets" / f"hero-{language}.png").exists():
             problems.append(f"missing docs/assets/hero-{language}.png")
     for problem in problems:

@@ -1710,7 +1710,7 @@ impl App {
             .map(|m| m.private_working_set as f64 / (1024.0 * 1024.0))
             .unwrap_or(0.0);
         StatusDto {
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: pecofence_core::brand::RELEASE_VERSION.to_string(),
             protocol: PROTOCOL_VERSION,
             pid: std::process::id(),
             instance: self.instance.clone(),

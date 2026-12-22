@@ -14,7 +14,7 @@ const RULE_HELP: &str = "Rule: id, 0-based index, or name";
 const RECT_HELP: &str = "x,y,w,h in physical pixels, virtual-screen coordinates";
 
 #[derive(Parser, Debug)]
-#[command(name = "pecofence-cli", version, about = ABOUT, long_about = None)]
+#[command(name = "pecofence-cli", version = pecofence_core::brand::RELEASE_VERSION, about = ABOUT, long_about = None)]
 #[command(propagate_version = true, disable_help_subcommand = true)]
 pub struct Cli {
     /// Talk to a named test instance (PECOFENCE_INSTANCE)

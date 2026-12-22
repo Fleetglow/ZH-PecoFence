@@ -522,7 +522,10 @@ impl AppState {
         // of a newer kind of fence, say) goes at this version's first save. A copy stays in the
         // backups for when the newer version comes back (docs/UPGRADING.md).
         if let Some(by) = state.config.saved_by.clone()
-            && pecofence_core::config_store::newer_version(&by, env!("CARGO_PKG_VERSION"))
+            && pecofence_core::config_store::newer_version(
+                &by,
+                pecofence_core::brand::RELEASE_VERSION,
+            )
             && state.recovered_from.is_none()
             && state.locked_config.is_none()
         {
@@ -1539,7 +1542,7 @@ impl AppState {
             tracing::info!(pruned, "note texts without a fence dropped");
         }
         self.remember_folder_views();
-        self.config.saved_by = Some(env!("CARGO_PKG_VERSION").to_string());
+        self.config.saved_by = Some(pecofence_core::brand::RELEASE_VERSION.to_string());
         self.saver.save(self.config.clone());
         self.dirty = false;
         tracing::debug!("config handed to the saver thread");

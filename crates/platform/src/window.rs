@@ -1769,6 +1769,25 @@ pub fn set_cursor_where_it_is() -> bool {
     unsafe { SetCursorPos(at.x, at.y).as_bool() }
 }
 
+windows_core::link!("user32.dll" "system" fn GetMessagePos() -> u32);
+windows_core::link!("user32.dll" "system" fn GetMessageTime() -> i32);
+
+/// Screen position of the message being dispatched by this thread.
+pub fn message_position() -> POINT {
+    // SAFETY: reads the calling thread's last retrieved message.
+    let position = unsafe { GetMessagePos() };
+    POINT {
+        x: position as i16 as i32,
+        y: (position >> 16) as i16 as i32,
+    }
+}
+
+/// Tick count of the message being dispatched by this thread.
+pub fn message_time() -> u32 {
+    // SAFETY: reads the calling thread's last retrieved message.
+    (unsafe { GetMessageTime() }) as u32
+}
+
 /// Screen-space cursor position.
 pub fn cursor_pos() -> POINT {
     let mut pt = POINT::default();

@@ -1,4 +1,4 @@
-//! Raw mouse input sink, registered only while the desktop is in the foreground (plan §5.4).
+//! Raw mouse and keyboard input sinks.
 
 use crate::bindings::*;
 use windows_core::Result;
@@ -47,8 +47,9 @@ pub fn unregister_mouse_sink() -> Result<()> {
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32).ok() }
 }
 
-/// Decodes a `WM_INPUT` message's button flags. Returns `None` for non-mouse input or errors.
-pub fn mouse_buttons_from_wm_input(lparam: isize) -> Option<MouseButtons> {
+/// Decodes a `WM_INPUT` message's button flags and absolute position for button events or
+/// while tracking a drag. Returns `None` for non-mouse input or errors.
+pub fn mouse_buttons_from_wm_input(lparam: isize, track_motion: bool) -> Option<MouseButtons> {
     let handle = HRAWINPUT(lparam as *mut core::ffi::c_void);
     // SAFETY: RAWINPUT is plain old data; all-zero is a valid (empty) packet.
     let mut raw: RAWINPUT = unsafe { core::mem::zeroed() };
@@ -72,32 +73,33 @@ pub fn mouse_buttons_from_wm_input(lparam: isize) -> Option<MouseButtons> {
     let flags = unsafe { mouse.Anonymous.ulButtons } & 0xffff;
     // An absolute report counts 0 to 65535 across the primary screen, or across all the
     // monitors together.
-    let moved_to = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0).then(|| {
-        // SAFETY: plain metric reads.
-        let (x0, y0, w, h) = unsafe {
-            if mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0 {
-                (
-                    GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    GetSystemMetrics(SM_YVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                )
-            } else {
-                (
-                    0,
-                    0,
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
-                )
-            }
-        };
-        (
-            x0 + ((mouse.lLastX as i64 * w as i64) >> 16) as i32,
-            y0 + ((mouse.lLastY as i64 * h as i64) >> 16) as i32,
-        )
-    });
+    let moved_to =
+        ((track_motion || flags != 0) && mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0).then(|| {
+            // SAFETY: plain metric reads.
+            let (x0, y0, w, h) = unsafe {
+                if mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0 {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN),
+                        GetSystemMetrics(SM_CYSCREEN),
+                    )
+                }
+            };
+            (
+                x0 + ((mouse.lLastX as i64 * w as i64) >> 16) as i32,
+                y0 + ((mouse.lLastY as i64 * h as i64) >> 16) as i32,
+            )
+        });
     // Raw input reports physical buttons.
-    let (down, up, menu_up) = if buttons_swapped() {
+    let (down, up, menu_up) = if flags != 0 && buttons_swapped() {
         (
             RI_MOUSE_RIGHT_BUTTON_DOWN,
             RI_MOUSE_RIGHT_BUTTON_UP,

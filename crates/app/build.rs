@@ -4,12 +4,15 @@
 // Windows SDK's `rc.exe` and handed to the linker. If `rc.exe` cannot be found the build still
 // succeeds, without an icon (a `cargo:warning` says so). `PECOFENCE_RC` overrides the path.
 //
-// `crates/watchdog/build.rs` and `crates/shellhost/build.rs` include this file so the
-// executables carry the same icon.
+// The CLI, watchdog and shell helper build scripts include this file so the executables
+// carry the same icon and release version.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "../../scripts/release-version.rs"]
+mod release_version;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -38,8 +41,9 @@ fn main() {
         return;
     };
 
+    let version = release_version::release_version(&manifest_dir);
     let rc_path = out_dir.join("pecofence.rc");
-    std::fs::write(&rc_path, rc_source(&ico)).expect("write .rc");
+    std::fs::write(&rc_path, rc_source(&ico, &version)).expect("write .rc");
     let res_path = out_dir.join("pecofence.res");
     // /nologo, /fo output; no /i needed because the script includes no headers.
     let status = Command::new(&rc)
@@ -132,10 +136,8 @@ const CLI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 "#;
 
 /// The resource script: icon 1 plus a VERSIONINFO block derived from the Cargo manifest.
-fn rc_source(ico: &Path) -> String {
-    let ver = |k: &str| env::var(format!("CARGO_PKG_VERSION_{k}")).unwrap_or_else(|_| "0".into());
-    let (major, minor, patch) = (ver("MAJOR"), ver("MINOR"), ver("PATCH"));
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+fn rc_source(ico: &Path, version: &str) -> String {
+    let numeric_version = version.replace('.', ",");
     let name = env::var("CARGO_PKG_NAME").unwrap_or_default();
     let description = env::var("CARGO_PKG_DESCRIPTION").unwrap_or_default();
     // Windows shows the file description as the program's name: the source line of its
@@ -157,8 +159,8 @@ fn rc_source(ico: &Path) -> String {
         r#"1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION {major},{minor},{patch},0
-PRODUCTVERSION {major},{minor},{patch},0
+FILEVERSION {numeric_version}
+PRODUCTVERSION {numeric_version}
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -184,7 +186,6 @@ END
 "#,
         description = esc(&description),
         name = esc(&name),
-        version = esc(&version),
     )
 }
 

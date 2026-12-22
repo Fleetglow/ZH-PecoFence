@@ -172,7 +172,7 @@ fn download_dir() -> PathBuf {
 }
 
 pub(super) fn user_agent() -> String {
-    format!("PecoFence/{}", env!("CARGO_PKG_VERSION"))
+    format!("PecoFence/{}", pecofence_core::brand::RELEASE_VERSION)
 }
 
 /// The release API, its download prefix, and the optional fallback served by test instances.
@@ -269,11 +269,11 @@ fn check(test_instance: bool, ui_language: &str) -> std::result::Result<Done, St
                 waited_ms = started.elapsed().as_millis() as u64,
                 "update: answer from the site"
             );
-            let newer = updates::is_newer(&release.version, env!("CARGO_PKG_VERSION"));
+            let newer = updates::is_newer(&release.version, pecofence_core::brand::RELEASE_VERSION);
             return Ok(Done::Checked(newer.then_some(release)));
         }
     };
-    if !updates::is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+    if !updates::is_newer(&release.version, pecofence_core::brand::RELEASE_VERSION) {
         return Ok(Done::Checked(None));
     }
     // The test feed serves the notes too; GitHub's raw files otherwise.

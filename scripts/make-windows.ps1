@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
   [ValidateSet("All", "Portable", "Installer")][string]$Format = "All",
-  [string]$Version = "",
+  [Alias("Version")][string]$ReleaseVersion = "",
   [string]$TargetDir = "target/package",
   [string]$Python = "python",
   [string]$Repository = "",
@@ -32,10 +32,11 @@ function Write-Checksum([string]$Path) {
 
 Push-Location -LiteralPath $root
 try {
-  $workspaceVersion = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-  if (-not $Version) { $Version = $workspaceVersion }
-  if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$' -or $Version -cne $workspaceVersion) {
-    throw "Package version must match Cargo.toml ($workspaceVersion)"
+  $manifestReleaseVersion = & $Python scripts/release-version.py
+  if ($LASTEXITCODE -ne 0) { throw "Invalid release version in Cargo.toml" }
+  if (-not $ReleaseVersion) { $ReleaseVersion = $manifestReleaseVersion }
+  if ($ReleaseVersion -cne $manifestReleaseVersion) {
+    throw "Package release version must match Cargo.toml ($manifestReleaseVersion)"
   }
   if (-not $Repository) { $Repository = $env:GITHUB_REPOSITORY }
   if (-not $Repository) { $Repository = "DayuanJiang/PecoFence" }
@@ -65,12 +66,17 @@ try {
     }
   }
   # Catch stale --SkipBuild output before assigning it the current release name.
-  $builtVersion = (Get-Item -LiteralPath (Join-Path $release "pecofence.exe")).VersionInfo.ProductVersion
-  if ($builtVersion -cne $Version) { throw "Built app version '$builtVersion' does not match $Version; rebuild with the Windows SDK installed" }
+  $info = (Get-Item -LiteralPath (Join-Path $release "pecofence.exe")).VersionInfo
+  $fileVersion = "{0}.{1}.{2}.{3}" -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+  $productVersion = "{0}.{1}.{2}.{3}" -f $info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart
+  if ($info.ProductVersion -cne $ReleaseVersion -or $info.FileVersion -cne $ReleaseVersion -or
+      $fileVersion -cne $ReleaseVersion -or $productVersion -cne $ReleaseVersion) {
+    throw "Built app version '$($info.ProductVersion)' does not match release version $ReleaseVersion; rebuild with the Windows SDK installed"
+  }
 
   $distRoot = Join-Path $root "dist"
   $stagingRoot = [IO.Path]::GetFullPath((Join-Path $distRoot ".staging"))
-  $baseName = "pecofence-v$Version-x64"
+  $baseName = "pecofence-v$ReleaseVersion-x64"
   $common = Join-Path $stagingRoot "$baseName-common"
   Reset-Stage $common
   foreach ($exe in @("pecofence.exe", "pecofence-watchdog.exe", "pecofence-shell.exe", "pecofence-cli.exe")) {
@@ -96,7 +102,7 @@ try {
       Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
       Write-Checksum $zip
     } else {
-      & $Iscc --quiet "--define=PayloadDir=$stage" "--define=AppVersion=$Version" "--define=Repository=$Repository" "--output-dir=$distRoot" "--output-filename=$baseName-setup" packaging/inno/pecofence.iss
+      & $Iscc --quiet "--define=PayloadDir=$stage" "--define=AppVersion=$ReleaseVersion" "--define=Repository=$Repository" "--output-dir=$distRoot" "--output-filename=$baseName-setup" packaging/inno/pecofence.iss
       if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
       Write-Checksum (Join-Path $distRoot "$baseName-setup.exe")
     }

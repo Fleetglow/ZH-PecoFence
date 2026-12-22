@@ -24,8 +24,8 @@ jobs:
       - name: Check release version
         shell: pwsh
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Tag must match Cargo.toml version" }
+          python scripts/release-version.py --tag $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify
         shell: pwsh
         run: |
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         env:
           PACKAGE_REPOSITORY: ${{ github.repository }}
-        run: ./scripts/make-windows.ps1 -Repository $env:PACKAGE_REPOSITORY
+        run: ./scripts/make-windows.ps1 -ReleaseVersion ($env:GITHUB_REF_NAME.Substring(1)) -Repository $env:PACKAGE_REPOSITORY
       - name: Package and installer smoke tests
         env:
           PACKAGE_REPOSITORY: ${{ github.repository }}

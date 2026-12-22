@@ -79,7 +79,7 @@ pub(crate) fn read_asset(root: &Path, name: &str) -> Result<Vec<u8>> {
 fn web_manifest(bytes: &[u8]) -> Result<list::Manifest> {
     let m = list::parse_manifest(bytes)?;
     if m.layer != "web"
-        || list::needs_newer_app(&m, env!("CARGO_PKG_VERSION"))
+        || list::needs_newer_app(&m, pecofence_core::brand::RELEASE_VERSION)
         || !list::valid_plain_name(&m.id)
     {
         return Err(pecofence_core::i18n::text(

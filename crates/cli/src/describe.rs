@@ -475,7 +475,7 @@ pub fn catalog() -> Value {
         .map(|(code, meaning)| json!({ "code": code, "exitCode": code.exit_code(), "meaning": meaning }))
         .collect();
     json!({
-        "cli": env!("CARGO_PKG_VERSION"),
+        "cli": pecofence_core::brand::RELEASE_VERSION,
         "protocol": PROTOCOL_VERSION,
         "exitCodes": {
             "0": "success",

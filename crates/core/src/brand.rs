@@ -4,6 +4,8 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 pub const NAME: &str = "PecoFence";
+/// The application release version, including the fork revision.
+pub const RELEASE_VERSION: &str = env!("PECOFENCE_RELEASE_VERSION");
 /// Microsoft Store product id (Partner Center, packaging/msix/identity.json).
 pub const STORE_PRODUCT_ID: &str = "9MV6WG3XNWSX";
 pub const REPOSITORY_URL: &str = "https://github.com/DayuanJiang/PecoFence";

@@ -738,7 +738,7 @@ fn check(a: Args) -> Result<bool, String> {
         1 => format!("an error escaped {e}"),
         n => format!("an error escaped {n} times {e}"),
     }));
-    let v = env!("CARGO_PKG_VERSION");
+    let v = pecofence_core::brand::RELEASE_VERSION;
     println!(
         "PASS: ran {} {} ({} layer) for {:.0} s in PecoFence {v}'s plugin host",
         m.id, m.version, m.layer, a.seconds

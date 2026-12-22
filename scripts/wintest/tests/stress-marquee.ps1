@@ -26,6 +26,8 @@
 #                  first frame, no other colour, the navigation and the title fade in
 #   S  perf-01, motion-12  the rectangle reaches to where the last report put the pointer: it is
 #                  drawn after one move past the drag threshold, with no report after it
+#   T  the first drag immediately after minimizing another program and rapid consecutive drags
+#      each draw the right rectangle and select the file under it
 #   --var Desk=shown  the parts run while Windows shows the desktop (Win+D with a window open: the
 #                     desktop's window is raised over every window, the fences float over it);
 #   --var Desk=left   after the desktop was shown and left so before PecoFence started. The
@@ -34,7 +36,7 @@
 #   run.sh tests/stress-marquee.ps1                       all parts, about 5 minutes, release build
 #   run.sh --var Part=ACD --var Rec=after tests/...       some parts; Rec records rec-<part>-<Rec>
 #                                                         for the before / after animations
-if (-not (Get-Variable Part -ErrorAction SilentlyContinue)) { $Part = 'ABCDEFGHIJKLMNPQRS' }
+if (-not (Get-Variable Part -ErrorAction SilentlyContinue)) { $Part = 'ABCDEFGHIJKLMNPQRST' }
 if (-not (Get-Variable Rec -ErrorAction SilentlyContinue)) { $Rec = '' }
 . C:\pf\kit\rec.ps1
 Add-Type @'
@@ -48,9 +50,12 @@ public static class Mq {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr hProcess, uint flags);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  public static void MoveTo(int x, int y) {
+  public static void MoveTo(int x, int y) { MouseAt(0x8001, x, y); }
+  // One input reports the new position and button-up together.
+  public static void ReleaseAt(int x, int y) { MouseAt(0x8005, x, y); }
+  static void MouseAt(uint flags, int x, int y) {
     int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
-    mouse_event(0x8001, x * 65535 / (w - 1), y * 65535 / (h - 1), 0, UIntPtr.Zero);
+    mouse_event(flags, x * 65535 / (w - 1), y * 65535 / (h - 1), 0, UIntPtr.Zero);
   }
   public static Thread Glide(int x0, int y0, int x1, int y1, int ms) {
     var t = new Thread(() => {
@@ -1010,6 +1015,66 @@ function PartQ() {
   Check 'Q a rectangle in the rows of the name selects it (the name''s box is as wide as the cell)' ($onName -eq 'a2') "selected [$onName]"
 }
 if ($Part -match 'Q') { PartQ }
+
+function PartT() {
+  trap { PfTrap $_; continue }
+  Case 'T the first drag after minimizing and a burst of short drags select a desktop file'
+  $item = ItemPt '桌面' 'a2.pf3'
+  Check 'T the loose desktop file is present' ($null -ne $item) 'a2.pf3'
+  if (-not $item) { return }
+  $x0 = $item[0] + 95; $y0 = $item[1] - 25
+  $x1 = $item[0] - 10
+  $band = 'PecoFence.MarqueeBand'
+  $notepad = [IntPtr]::Zero
+  try {
+    SmNotepad
+    $notepad = @([W]::Tops('Notepad')) | Select-Object -First 1
+    Check 'T Notepad is the active window before minimizing' ($notepad -and [G]::GetForegroundWindow() -eq $notepad) "foreground: $([W]::Info([G]::GetForegroundWindow()))"
+    if (-not $notepad) { return }
+
+    [G]::MoveTo($x0, $y0)
+    [Mq]::ShowWindow($notepad, 6) | Out-Null
+    MDown
+    $y1 = $item[1] + 12
+    [Mq]::MoveTo($x1, $y1)
+    $first = [Mq]::WaitVis($band, 150)
+    $rect = BandRect
+    MUp
+    $gone = [Mq]::WaitGone($band, 1000)
+    $selected = SelNames
+    $rectMatches = $rect -and [math]::Abs($rect[0] - $x1) -le 3 -and [math]::Abs($rect[1] - $y0) -le 3 -and
+        [math]::Abs($rect[2] - $x0) -le 3 -and [math]::Abs($rect[3] - $y1) -le 3
+    Check 'T the first drag after minimizing draws from the press and clears the band on release with a2 selected' ($first -ge 0 -and $rectMatches -and $gone -ge 0 -and $selected -eq 'a2') "draw latency ${first} ms, rectangle [$($rect -join ',')], band gone after ${gone} ms, selected [$selected]"
+
+    $midX = $item[0] + 65
+    $missed = @()
+    $lingeringBand = @()
+    $wrongSelection = @()
+    foreach ($i in 1..16) {
+      $y1 = $item[1] + 12 + 12 * ($i % 2)
+      [Mq]::MoveTo($x0, $y0)
+      MDown
+      [Mq]::MoveTo($midX, $y1)
+      Start-Sleep -Milliseconds 35
+      $actual = BandRect
+      # The rectangle stays beside a2 until button-up supplies a point over the icon.
+      [Mq]::ReleaseAt($x1, $y1)
+      if ([Mq]::WaitGone($band, 1000) -lt 0) { $lingeringBand += $i }
+      $selected = SelNames
+      if (-not $actual -or [math]::Abs($actual[0] - $midX) -gt 3 -or [math]::Abs($actual[1] - $y0) -gt 3 -or
+          [math]::Abs($actual[2] - $x0) -gt 3 -or [math]::Abs($actual[3] - $y1) -gt 3) { $missed += $i }
+      if ($selected -ne 'a2') { $wrongSelection += $i }
+    }
+    Check 'T every drag in the burst draws its own rectangle and clears it on release with a2 selected' ($missed.Count -eq 0 -and $lingeringBand.Count -eq 0 -and $wrongSelection.Count -eq 0) "wrong or missing rectangles [$($missed -join ',')], bands still visible [$($lingeringBand -join ',')], wrong or missing selections [$($wrongSelection -join ',')]"
+  } finally {
+    MUp
+    if ($notepad) {
+      $res = [IntPtr]::Zero
+      [G]::SendMessageTimeoutW($notepad, 0x10, [IntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$res) | Out-Null
+    }
+  }
+}
+if ($Part -match 'T') { PartT }
 
 # The content draws of fence $id the app logged since $since: how many drew parts, how many the whole.
 function ContentDraws($id, $since) {

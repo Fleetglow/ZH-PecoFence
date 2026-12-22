@@ -21,7 +21,6 @@ const CMD_TOGGLE_DESKTOP_ICONS: usize = 0x7402;
 /// The desktop view's Edit › Undo (`SFVIDM_EDIT_UNDO`).
 const CMD_UNDO: usize = 0x701B;
 const LVM_GETSELECTEDCOUNT: u32 = 0x1000 + 50; // LVM_FIRST + 50
-const LVM_GETHOTITEM: u32 = 0x1000 + 61; // LVM_FIRST + 61
 const LVM_GETITEMCOUNT: u32 = 0x1000 + 4; // LVM_FIRST + 4
 const LVM_GETITEMSTATE: u32 = 0x1000 + 44; // LVM_FIRST + 44
 const LVIS_DROPHILITED: isize = 0x0008;
@@ -209,59 +208,102 @@ pub fn ask_desktop_selected_count(
         .is_ok()
 }
 
-/// True when the pointer is on one of Windows' own desktop icons: `window` (what
-/// `WindowFromPoint` found under it) is Explorer's desktop list view, and the icon it tracks for
-/// its hover highlight is set. False for its empty space, any other window, or no answer.
-pub fn desktop_icon_hovered(window: HWND) -> bool {
-    if crate::desktop::class_name(window) != "SysListView32" {
-        return false;
-    }
-    let mut item = usize::MAX;
-    // SAFETY: plain FFI call with a timeout; Explorer owns the list view.
+/// Resolve an MSAA hit at the saved screen coordinates. List-view items are one-based
+/// MSAA child IDs; the client itself or an empty result means no item.
+fn desktop_icon_hit(
+    pt: POINT,
+    hit_test: impl FnOnce(i32, i32) -> windows_core::Result<VARIANT>,
+) -> isize {
+    let Ok(mut hit) = hit_test(pt.x, pt.y) else {
+        return -2;
+    };
+    // SAFETY: read the active VARIANT member, then clear the result owned by this call.
     unsafe {
-        SendMessageTimeoutW(
-            window,
-            LVM_GETHOTITEM,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG as u32,
-            200,
-            Some(&mut item),
-        );
+        let inner = &*hit.Anonymous.Anonymous;
+        let item = match inner.vt.0 {
+            0 => -1, // VT_EMPTY: the point is outside the accessible object.
+            vt if vt == VT_I4 as u16 => (inner.Anonymous.lVal as isize - 1).max(-1),
+            _ => -2,
+        };
+        let _ = VariantClear(&mut hit);
+        item
     }
-    (item as isize) >= 0
 }
 
-/// [`desktop_icon_hovered`] asked on a thread of its own, so that the UI thread does not wait
-/// for Explorer at a press on the desktop. The answer is posted to `reply_to` as `message`,
-/// with `tag` in wParam and in lParam the index of the icon under the pointer, -1 for none,
-/// -2 when Explorer did not answer within 200 ms. False when the thread could not be started:
-/// nothing will be posted.
-pub fn ask_desktop_icon_hovered(list: HWND, reply_to: HWND, message: u32, tag: usize) -> bool {
+/// The list view's MSAA object marshals hit tests across processes, in screen coordinates.
+fn desktop_icon_at(list: HWND, pt: POINT) -> isize {
+    let Ok(_com) = crate::com::MtaGuard::init() else {
+        return -2;
+    };
+    // SAFETY: MSAA supplies a marshalled IAccessible for Explorer's client area.
+    let Ok(acc): windows_core::Result<IAccessible> =
+        (unsafe { AccessibleObjectFromWindow(list, OBJID_CLIENT as u32) })
+    else {
+        return -2;
+    };
+    desktop_icon_hit(pt, |x, y| unsafe { acc.accHitTest(x, y) })
+}
+
+/// Tracks outstanding MSAA calls by list window. The lock only protects the list of handles.
+static ICON_QUERIES: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+struct IconQuery(isize);
+
+impl IconQuery {
+    fn try_start(list: isize) -> Option<Self> {
+        let mut active = ICON_QUERIES.lock().unwrap();
+        if active.contains(&list) {
+            return None;
+        }
+        active.push(list);
+        Some(Self(list))
+    }
+}
+
+impl Drop for IconQuery {
+    fn drop(&mut self) {
+        ICON_QUERIES.lock().unwrap().retain(|&list| list != self.0);
+    }
+}
+
+/// Ask Explorer on a background thread which icon contains the saved press point. The
+/// answer is posted to `reply_to` as `message`, with `tag` in wParam and the zero-based
+/// icon index in lParam, -1 for none, -2 for no answer within 200 ms. False when the
+/// reply thread could not be started: nothing will be posted.
+pub fn ask_desktop_icon_hovered(
+    list: HWND,
+    pt: POINT,
+    reply_to: HWND,
+    message: u32,
+    tag: usize,
+) -> bool {
     let (list, reply_to) = (list.0 as isize, reply_to.0 as isize);
     std::thread::Builder::new()
         .name("pecofence-icon-hovered".into())
         .stack_size(64 * 1024)
         .spawn(move || {
             let started = std::time::Instant::now();
-            let mut item = usize::MAX;
-            // SAFETY: plain FFI call with a timeout; Explorer owns the list view.
-            let answered = unsafe {
-                SendMessageTimeoutW(
-                    HWND(list as *mut core::ffi::c_void),
-                    LVM_GETHOTITEM,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG as u32,
-                    200,
-                    Some(&mut item),
-                )
-            }
-            .0 != 0;
-            let item = if answered { (item as isize).max(-1) } else { -2 };
+            // MSAA supplies no timeout here. Keep the reservation until the worker returns,
+            // even after posting -2, so the same list cannot accumulate blocked workers.
+            let item = IconQuery::try_start(list).map_or(-2, |query| {
+                let (answer, answered) = std::sync::mpsc::channel();
+                let _ = std::thread::Builder::new()
+                    .name("pecofence-icon-hit-test".into())
+                    .spawn(move || {
+                        let item = desktop_icon_at(HWND(list as *mut core::ffi::c_void), pt);
+                        drop(query);
+                        let _ = answer.send(item);
+                    });
+                answered
+                    .recv_timeout(
+                        std::time::Duration::from_millis(200).saturating_sub(started.elapsed()),
+                    )
+                    .unwrap_or(-2)
+            });
+            let answered = item != -2;
             let ms = started.elapsed().as_millis() as u64;
             if ms >= 20 || !answered {
-                tracing::info!(item, answered, tag, ms, "desktop icons: Explorer was asked which one is under the pointer, off the UI thread");
+                tracing::info!(item, answered, tag, ms, "desktop icons: Explorer was asked which one is at the press point, off the UI thread");
             }
             // SAFETY: plain FFI call; a window that is gone by now takes nothing.
             unsafe {
@@ -274,6 +316,43 @@ pub fn ask_desktop_icon_hovered(list: HWND, reply_to: HWND, message: u32, tag: u
             }
         })
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_icon_query_only_blocks_the_list_that_is_busy() {
+        let stuck = IconQuery::try_start(101).unwrap();
+        assert!(IconQuery::try_start(101).is_none());
+        assert!(IconQuery::try_start(102).is_some());
+        assert!(IconQuery::try_start(101).is_none());
+        drop(stuck);
+        assert!(IconQuery::try_start(101).is_some());
+    }
+
+    #[test]
+    fn desktop_icon_hit_uses_the_saved_press_instead_of_the_hot_item() {
+        let press = POINT { x: -100, y: 200 };
+        let hit_test = |x, y| {
+            let mut result = VARIANT::default();
+            // MSAA list-view children are numbered from one; zero is the list itself.
+            unsafe {
+                let inner = &mut *result.Anonymous.Anonymous;
+                inner.vt = VARTYPE(VT_I4 as u16);
+                inner.Anonymous.lVal = if (x, y) == (-100, 200) {
+                    3
+                } else {
+                    CHILDID_SELF
+                };
+            }
+            Ok(result)
+        };
+        let later_pointer = POINT { x: 400, y: 500 };
+        assert_eq!(desktop_icon_hit(later_pointer, hit_test), -1);
+        assert_eq!(desktop_icon_hit(press, hit_test), 2);
+    }
 }
 
 /// How long [`desktop_icon_drop_target`] may ask Explorer in all. 1500 icons take about

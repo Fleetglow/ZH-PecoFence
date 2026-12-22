@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use windows_core::{Error, Result};
 
 pub type EventCallback = Box<dyn FnMut(u32, HWND)>;
+type TimedEventCallback = Box<dyn FnMut(u32, HWND, u32)>;
 
 thread_local! {
-    static CALLBACKS: RefCell<HashMap<isize, EventCallback>> = RefCell::new(HashMap::new());
+    static CALLBACKS: RefCell<HashMap<isize, TimedEventCallback>> = RefCell::new(HashMap::new());
 }
 
 pub const SYSTEM_FOREGROUND: u32 = EVENT_SYSTEM_FOREGROUND as u32;
@@ -33,29 +34,49 @@ impl WinEventHook {
         Self::install_for(event_min, event_max, 0, callback)
     }
 
+    /// Includes the Windows tick count at which the event was generated.
+    pub fn install_timed(
+        event_min: u32,
+        event_max: u32,
+        callback: TimedEventCallback,
+    ) -> Result<Self> {
+        let flags = (WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) as u32;
+        Self::hook(event_min, event_max, 0, flags, callback)
+    }
+
     /// Like [`install`](Self::install), for the events that the threads of process `pid`
     /// cause (0: every process).
     pub fn install_for(
         event_min: u32,
         event_max: u32,
         pid: u32,
-        callback: EventCallback,
+        mut callback: EventCallback,
     ) -> Result<Self> {
         let flags = (WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) as u32;
-        Self::hook(event_min, event_max, pid, flags, callback)
+        Self::hook(
+            event_min,
+            event_max,
+            pid,
+            flags,
+            Box::new(move |event, hwnd, _| callback(event, hwnd)),
+        )
     }
 
     /// An out-of-context hook for the events that the threads of this process cause (the
     /// other hooks skip them): a window Windows makes inside this process, such as a file
     /// operation's progress window, reports only here.
-    pub fn install_own(event_min: u32, event_max: u32, callback: EventCallback) -> Result<Self> {
+    pub fn install_own(
+        event_min: u32,
+        event_max: u32,
+        mut callback: EventCallback,
+    ) -> Result<Self> {
         let pid = std::process::id();
         Self::hook(
             event_min,
             event_max,
             pid,
             WINEVENT_OUTOFCONTEXT as u32,
-            callback,
+            Box::new(move |event, hwnd, _| callback(event, hwnd)),
         )
     }
 
@@ -64,7 +85,7 @@ impl WinEventHook {
         event_max: u32,
         pid: u32,
         flags: u32,
-        callback: EventCallback,
+        callback: TimedEventCallback,
     ) -> Result<Self> {
         // SAFETY: the callback is a `extern "system"` fn with the documented signature.
         let hook =
@@ -94,7 +115,7 @@ unsafe extern "system" fn event_proc(
     id_object: i32,
     _id_child: i32,
     _thread: u32,
-    _time: u32,
+    event_time: u32,
 ) {
     // OBJID_WINDOW == 0: only whole-window events (a reorder names the parent's client area,
     // a popup menu its own).
@@ -123,7 +144,7 @@ unsafe extern "system" fn event_proc(
     }
     if let Some(mut cb) = taken {
         let started = std::time::Instant::now();
-        cb(event, hwnd);
+        cb(event, hwnd, event_time);
         crate::busy::note_event(event, started.elapsed());
         CALLBACKS.with(|c| {
             // Only restore if the hook was not dropped inside the callback.

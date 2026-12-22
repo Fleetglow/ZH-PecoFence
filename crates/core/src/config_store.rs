@@ -336,7 +336,7 @@ impl ConfigStore {
                     report.waited += LOCK_RETRY;
                 }
                 Ok(cfg) => {
-                    report.menu_style = menu_style_from(&cfg, env!("CARGO_PKG_VERSION"));
+                    report.menu_style = menu_style_from(&cfg, crate::brand::RELEASE_VERSION);
                     return Ok(migrate(cfg));
                 }
                 Err(e) => return Err(e),
@@ -671,10 +671,16 @@ impl SaverShared {
 /// `saved_by` names a version newer than `ours` (`0.4.0` against `0.3.2`; a suffix such as
 /// `-beta` is ignored). False for anything that does not read as a version.
 pub fn newer_version(saved_by: &str, ours: &str) -> bool {
-    fn parts(v: &str) -> Option<(u32, u32, u32)> {
+    fn parts(v: &str) -> Option<[u32; 4]> {
         let core = v.trim().split(['-', '+']).next()?;
-        let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
-        Some((it.next()??, it.next()??, it.next().unwrap_or(Some(0))?))
+        let mut parts = core.split('.').map(|part| part.parse::<u32>().ok());
+        let parsed = [
+            parts.next()??,
+            parts.next()??,
+            parts.next().unwrap_or(Some(0))?,
+            parts.next().unwrap_or(Some(0))?,
+        ];
+        parts.next().is_none().then_some(parsed)
     }
     matches!((parts(saved_by), parts(ours)), (Some(a), Some(b)) if a > b)
 }
@@ -1000,7 +1006,7 @@ pub fn lint(cfg: &Config) -> Vec<Lint> {
 /// Schema migration chain, choices this version no longer offers, and a default of an earlier
 /// version that the file holds as if it were a choice.
 pub fn migrate(cfg: Config) -> Config {
-    migrate_as(cfg, env!("CARGO_PKG_VERSION"))
+    migrate_as(cfg, crate::brand::RELEASE_VERSION)
 }
 
 /// [`migrate`] as version `ours` does it.
@@ -1723,7 +1729,7 @@ mod tests {
         assert_eq!(store.load_reporting().1.menu_style, MenuStyleFrom::Default);
         let mut c = sample();
         c.settings.menu_style = MenuStyle::Windows11;
-        c.saved_by = Some(env!("CARGO_PKG_VERSION").into());
+        c.saved_by = Some(crate::brand::RELEASE_VERSION.into());
         store.save(&c).unwrap();
         let (outcome, report) = store.load_reporting();
         assert_eq!(report.menu_style, MenuStyleFrom::Chosen);
@@ -1913,6 +1919,10 @@ mod tests {
     fn versions_compare_by_number() {
         assert!(newer_version("0.4.0", "0.3.2"));
         assert!(newer_version("0.3.10", "0.3.9"));
+        assert!(newer_version("0.5.6.1", "0.5.6"));
+        assert!(newer_version("0.5.6.2", "0.5.6.1"));
+        assert!(newer_version("0.5.7", "0.5.6.1"));
+        assert!(!newer_version("0.5.6.1", "0.5.6.2"));
         assert!(newer_version("1.0", "0.9.9"));
         assert!(newer_version("0.4.0-beta.1", "0.3.2"));
         assert!(!newer_version("0.3.2", "0.3.2"));

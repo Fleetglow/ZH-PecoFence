@@ -745,7 +745,7 @@ impl App {
         }
         // The service takes 12 facts at most: this is the 12th.
         let system = serde_json::json!({
-            "app": format!("PecoFence {} ({install})", env!("CARGO_PKG_VERSION")),
+            "app": format!("PecoFence {} ({install})", pecofence_core::brand::RELEASE_VERSION),
             "windows": format!("build {}", pecofence_platform::desktop::os_build()),
             "displays": fact(displays.join(", ")),
             "settings": fact(behavior),
@@ -802,7 +802,7 @@ impl App {
         serde_json::json!({
             "type": "feedbackInfo",
             "url": url,
-            "app": env!("CARGO_PKG_VERSION"),
+            "app": pecofence_core::brand::RELEASE_VERSION,
             "language": pecofence_core::i18n::language().tag(),
             "crashed": self.feedback.previous_run_crashed,
             "system": system,

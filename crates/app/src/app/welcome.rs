@@ -1254,6 +1254,7 @@ mod tests {
     /// shows. A release without anything to tell only moves `WHATS_NEW_RELEASE`.
     #[test]
     fn the_whats_new_card_is_about_this_release() {
+        // The card tracks the upstream major/minor series.
         let version = env!("CARGO_PKG_VERSION");
         let release = version
             .rsplit_once('.')
