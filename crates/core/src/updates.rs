@@ -250,6 +250,27 @@ pub fn parse_release(json: &str, download_base: &str) -> Result<Release, String>
     })
 }
 
+/// Reads the redirect from the fork's `/releases/latest` page when its API is unavailable.
+/// The redirect carries the tag but no asset metadata, so this release offers the page only.
+pub fn parse_latest_release_redirect(location: &str) -> Result<Release, String> {
+    let prefix = format!("https://github.com/{REPOSITORY}/releases/tag/");
+    let tag = location
+        .strip_prefix(&prefix)
+        .ok_or("the latest release page did not redirect to a tag in this repository")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if !parse_version(version).is_some_and(|(_, prerelease)| !prerelease) {
+        return Err("the latest release page did not redirect to a stable version".into());
+    }
+    Ok(Release {
+        version: version.into(),
+        page: location.into(),
+        summary: String::new(),
+        store_line: None,
+        setup: None,
+        zip: None,
+    })
+}
+
 /// The site's `update.json`: the latest published release's version, whether it has a setup,
 /// the size of its portable zip, and the first point of its Store notes per UI language.
 #[derive(Deserialize)]
@@ -445,6 +466,24 @@ mod tests {
         assert!(
             parse_site_update(r#"{"version":"0.5.6.1/../x","setup":true}"#, BASE, "en").is_err()
         );
+    }
+
+    #[test]
+    fn only_a_stable_tag_in_the_forks_releases_can_back_up_the_api() {
+        let page = "https://github.com/Fleetglow/ZH-PecoFence/releases/tag/v0.5.6.1";
+        let release = parse_latest_release_redirect(page).unwrap();
+        assert_eq!(release.version, "0.5.6.1");
+        assert_eq!(release.page, page);
+        assert!(release.setup.is_none() && release.zip.is_none());
+
+        for target in [
+            "https://example.com/Fleetglow/ZH-PecoFence/releases/tag/v0.5.6.1",
+            "https://github.com/DayuanJiang/PecoFence/releases/tag/v0.5.6",
+            "https://github.com/Fleetglow/ZH-PecoFence/releases/tag/v0.5.6.2-beta.1",
+            "https://github.com/Fleetglow/ZH-PecoFence/releases/tag/v0.5.6.1?download=1",
+        ] {
+            assert!(parse_latest_release_redirect(target).is_err(), "{target}");
+        }
     }
 
     #[test]

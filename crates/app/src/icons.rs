@@ -94,13 +94,12 @@ struct Request {
     /// (`arrow_px`). Only for per-file keys: a symbolic link to a document would otherwise put
     /// its arrow on every file of the type.
     link_arrow: Option<u32>,
-    /// The icon is read out of the file itself (a program, an .ico, a shortcut): while the file
-    /// is busy (`shell::file_busy`) the worker reports a failure instead of the generic icon the
-    /// shell would hand back, so it is asked again later. Cleared for the last retry, which
-    /// takes whatever the shell hands back.
+    /// While a file with its own icon or thumbnail is busy (`shell::file_busy`), report a
+    /// failure so it is asked again later. The shell can return a generic icon as a success.
+    /// Cleared for the last retry, which takes whatever the shell hands back.
     wait_until_free: bool,
-    /// The file has an icon of its own (as `wait_until_free` at first, but it stays): a generic
-    /// picture for it is worth a line in the log, and a shortcut is then read by hand.
+    /// The file has an icon of its own: a generic picture for it is worth a line in the log,
+    /// and a shortcut is then read by hand.
     own_icon: bool,
     /// A re-check after the shell said that icons changed (`recheck_sources`): the file the
     /// cached picture was read out of, as it was then. The picture is read again, from that
@@ -612,6 +611,8 @@ impl IconCache {
                 }
                 _ => None,
             };
+            let per_file =
+                matches!(key, IconKey::ByContent { .. }) && !shell::is_namespace_path(path);
             let req = Request {
                 key: k.0.clone(),
                 path: path.to_path_buf(),
@@ -624,13 +625,8 @@ impl IconCache {
                 link_arrow: (self.variant.shortcut_arrows
                     && matches!(key, IconKey::ByContent { .. }))
                 .then(|| arrow_px(size_px, dpi)),
-                // Per-file icons of files (not thumbnails, folder previews or namespace items).
-                wait_until_free: icon_only
-                    && matches!(key, IconKey::ByContent { .. })
-                    && !shell::is_namespace_path(path),
-                own_icon: icon_only
-                    && matches!(key, IconKey::ByContent { .. })
-                    && !shell::is_namespace_path(path),
+                wait_until_free: per_file && (icon_only || thumbnail_capable(path)),
+                own_icon: per_file && icon_only,
                 recheck_source: None,
             };
             self.send(&req);
@@ -716,14 +712,17 @@ impl IconCache {
             if let Some(e) = r.error {
                 self.stats.first_error.get_or_insert(e);
             }
-            if r.image.is_none() && f.attempts < RETRY_ATTEMPTS && r.still_there {
-                // Still there but not extractable right now: try again later, and keep the
-                // entry pending so the windows keep showing the loading tile instead of the
-                // failure placeholder.
-                let delay = RETRY_DELAYS_MS[f.attempts as usize % RETRY_DELAYS_MS.len()];
-                f.attempts += 1;
-                // The last retry takes what the shell hands back, also for a file still busy.
-                if f.attempts == RETRY_ATTEMPTS {
+            let thumbnail_busy = !f.req.icon_only
+                && f.req.wait_until_free
+                && r.error == Some(ERROR_SHARING_VIOLATION);
+            if r.image.is_none() && r.still_there && (f.attempts < RETRY_ATTEMPTS || thumbnail_busy)
+            {
+                // Closing the file may leave the cache key unchanged, so wait rather than
+                // caching the generic icon the shell can return while the writer holds it.
+                let delay = RETRY_DELAYS_MS[f.attempts.min(RETRY_ATTEMPTS - 1) as usize];
+                f.attempts = (f.attempts + 1).min(RETRY_ATTEMPTS);
+                // The last icon-only retry takes what the shell hands back, even if still busy.
+                if f.attempts == RETRY_ATTEMPTS && f.req.icon_only {
                     f.req.wait_until_free = false;
                 }
                 tracing::debug!(key = %k.0, attempt = f.attempts, delay_ms = delay, error = ?r.error, "icon extraction failed; retrying");
@@ -1393,55 +1392,76 @@ mod tests {
         ));
     }
 
-    /// A program's icon is asked for again while its file is busy, and the last retry takes the
-    /// shell's answer whatever it is; type icons and thumbnails never wait.
+    /// A busy program stops waiting after the usual retries. A photo keeps waiting for its
+    /// thumbnail until the writer closes. Type icons never wait.
     #[test]
-    fn busy_files_are_asked_again_until_the_last_retry() {
+    fn busy_thumbnails_keep_waiting_past_the_icon_retry_limit() {
         let mut cache = IconCache::new(HWND::default());
         let (done, rx) = channel();
         cache.rx = rx;
-        let exe = Path::new("C:\\pf-test-missing\\geek.exe");
-        let (key, icon_only) = icon_key_for(exe, false, 1);
-        assert!(icon_only);
-        assert!(matches!(
-            cache.get(&key, exe, 48, 96, icon_only),
-            Lookup::Pending
-        ));
-        let k = (IconCache::cache_key(&key), 48);
-        assert!(cache.pending[&k].req.wait_until_free);
-        for attempt in 1..=RETRY_ATTEMPTS {
-            let id = cache.pending[&k].req.id;
+        let dir = Path::new("C:\\pf-test-missing");
+        for (name, expected_icon_only) in [("geek.exe", true), ("a.jpg", false)] {
+            let path = dir.join(name);
+            let (key, icon_only) = icon_key_for(&path, false, 1);
+            assert_eq!(icon_only, expected_icon_only);
+            assert!(matches!(
+                cache.get(&key, &path, 48, 96, icon_only),
+                Lookup::Pending
+            ));
+            let k = (IconCache::cache_key(&key), 48);
+            assert!(cache.pending[&k].req.wait_until_free);
+            let busy_responses = if icon_only {
+                RETRY_ATTEMPTS
+            } else {
+                RETRY_ATTEMPTS + 2
+            };
+            for attempt in 1..=busy_responses {
+                let id = cache.pending[&k].req.id;
+                done.send(Ready {
+                    key: k.0.clone(),
+                    size_px: 48,
+                    id,
+                    image: None,
+                    calm: None,
+                    error: Some(ERROR_SHARING_VIOLATION),
+                    still_there: true,
+                    source: None,
+                    unchanged: false,
+                })
+                .unwrap();
+                assert_eq!(cache.drain_results(), 0);
+                assert_eq!(
+                    cache.pending[&k].req.wait_until_free,
+                    !icon_only || attempt < RETRY_ATTEMPTS
+                );
+                assert!(matches!(
+                    cache.get(&key, &path, 48, 96, icon_only),
+                    Lookup::Pending
+                ));
+            }
             done.send(Ready {
                 key: k.0.clone(),
                 size_px: 48,
-                id,
-                image: None,
+                id: cache.pending[&k].req.id,
+                image: Some(Image::solid(1, 1, [1, 2, 3])),
                 calm: None,
-                error: Some(ERROR_SHARING_VIOLATION),
-                still_there: true,
+                error: None,
+                still_there: false,
                 source: None,
                 unchanged: false,
             })
             .unwrap();
-            assert_eq!(cache.drain_results(), 0);
-            assert_eq!(
-                cache.pending[&k].req.wait_until_free,
-                attempt < RETRY_ATTEMPTS
-            );
+            assert_eq!(cache.drain_results(), 1);
+            assert!(matches!(
+                cache.get(&key, &path, 48, 96, icon_only),
+                Lookup::Ready(Some(_))
+            ));
         }
-        let txt = Path::new("C:\\pf-test-missing\\a.txt");
-        let (txt_key, txt_icon) = icon_key_for(txt, false, 1);
-        cache.get(&txt_key, txt, 48, 96, txt_icon);
+        let txt = dir.join("a.txt");
+        let (txt_key, txt_icon) = icon_key_for(&txt, false, 1);
+        cache.get(&txt_key, &txt, 48, 96, txt_icon);
         assert!(
             !cache.pending[&(IconCache::cache_key(&txt_key), 48)]
-                .req
-                .wait_until_free
-        );
-        let jpg = Path::new("C:\\pf-test-missing\\a.jpg");
-        let (jpg_key, jpg_icon) = icon_key_for(jpg, false, 1);
-        cache.get(&jpg_key, jpg, 48, 96, jpg_icon);
-        assert!(
-            !cache.pending[&(IconCache::cache_key(&jpg_key), 48)]
                 .req
                 .wait_until_free
         );

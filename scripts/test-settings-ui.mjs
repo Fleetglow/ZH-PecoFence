@@ -2892,11 +2892,11 @@ async function runTests() {
     await show({ ...installer, state: 'downloadFailed', version: null });
     assert(status.textContent === '请稍后再试，或到 pecofence.jiang.jp 下载最新版本：没能下载新版本。' && button.textContent === '检查更新', 'Download failure wrong');
     await show({ ...installer, state: 'checkFailed', version: null });
-    assert(status.textContent === '请稍后再试，或到 pecofence.jiang.jp 下载最新版本：没能连上 GitHub 和 PecoFence 网站，检查不了更新。' && button.textContent === '检查更新', 'Check failure wrong');
+    assert(status.textContent === '检查更新失败，请稍后再试' && button.textContent === '检查更新', 'Check failure wrong');
     frame.contentWindow.testRefresh(); await settle();
-    assert(status.textContent === '请稍后再试，或到 pecofence.jiang.jp 下载最新版本：没能连上 GitHub 和 PecoFence 网站，检查不了更新。', 'State refresh lost the update card');
+    assert(status.textContent === '检查更新失败，请稍后再试', 'State refresh lost the update card');
     change(doc, 'language', 'en'); await settle();
-    assert(status.textContent === "Try again later, or get the latest version from pecofence.jiang.jp: couldn't reach GitHub or the PecoFence website to check for updates." && button.textContent === 'Check for updates', 'English card wrong: ' + status.textContent);
+    assert(status.textContent === "Couldn't check for updates. Try again later." && button.textContent === 'Check for updates', 'English card wrong: ' + status.textContent);
   });
 
   await test('Feedback page shows what will be sent and posts the report', async () => {
@@ -4245,7 +4245,7 @@ async function runTests() {
     assert(!doc.getElementById('nrTarget').disabled && !sel.closest('.picker').hidden, 'With a fence again the lists stay off');
     doc = await reset();
   });
-  await test('The update card: its title glides when a check\'s status line comes under it, and what is under a failed check\'s taller card glides down', async () => {
+  await test('The update card: its title glides when a check\'s status line comes under it, and what is under a failed download\'s taller card glides down', async () => {
     doc = await reset();
     assert(await motionReady(), 'The page never allowed transitions');
     const w = win(), was = frame.style.width;
@@ -4264,8 +4264,8 @@ async function runTests() {
       w.testUpdate({ state: 'checking', version: '', edition: 'installer', hasSetup: true });
       assert(rising() === 1, 'A click on 检查更新: the title jumps up to make room for the status line');
       assert(await until(() => !doc.getAnimations().filter(a => a.animationName !== 'ring-turn').length), 'The card never came to rest');
-      w.testUpdate({ state: 'checkFailed', version: '', edition: 'installer', hasSetup: true });
-      assert(card.offsetHeight > height, 'The failed check no longer needs a second line (the test needs another width)');
+      w.testUpdate({ state: 'downloadFailed', version: '', edition: 'installer', hasSetup: true });
+      assert(card.offsetHeight > height, 'The failed download no longer needs a second line (the test needs another width)');
       assert(gliding() === 1, 'The card grew by ' + (card.offsetHeight - height) + ' px and the card under it jumped');
     } finally { frame.style.width = was; }
     doc = await reset();

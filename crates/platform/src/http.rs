@@ -67,6 +67,8 @@ impl Drop for Handle {
 enum Reach {
     /// PecoFence's own requests (the updater, the statistics): not checked.
     App,
+    /// An app request that reads a redirect's destination without following it.
+    AppNoRedirect,
     /// A plugin's request to the internet: public addresses only, through the system proxy.
     Internet,
     /// A plugin's request to `local`: this computer (`Loopback`) or the device the user typed
@@ -79,7 +81,7 @@ enum Reach {
 impl Reach {
     fn fits(self, ip: &str) -> bool {
         match self {
-            Self::App => true,
+            Self::App | Self::AppNoRedirect => true,
             Self::Internet => public_ip(ip),
             Self::Loopback => loopback_ip(ip),
             Self::Lan => lan_ip(ip),
@@ -201,6 +203,21 @@ pub fn get(url: &str, user_agent: &str, headers: &str, limit: usize) -> Result<V
     }
 }
 
+/// Sends HEAD and returns the Location of a redirect without following it.
+pub fn head_redirect(url: &str, user_agent: &str) -> Result<String, String> {
+    let (status, headers, _) = request("HEAD", url, user_agent, "", &[], 0, Reach::AppNoRedirect)?;
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(format!("expected a redirect from {url}, got HTTP {status}"));
+    }
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("Location"))
+        .map(|(_, location)| location.trim().to_owned())
+        .filter(|location| !location.is_empty())
+        .ok_or_else(|| format!("redirect from {url} has no Location header"))
+}
+
 /// A plugin's request (`pf.http`): sends `verb` and returns the status, the response's header
 /// lines and its body (whatever the status, at most `limit` bytes). A redirect is returned as
 /// it is: the plugin host checks its target before it follows it.
@@ -317,8 +334,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Sends `verb` for `url` with `body`; returns the status and, for a 200, the response's body
-/// (at most `limit` bytes). A plugin's request (`reach` not `App`): no redirect is followed, the
-/// header lines come back and so does the body of any status.
+/// (at most `limit` bytes). A plugin's request returns headers and any response body without
+/// following redirects. `AppNoRedirect` returns only status and headers.
 fn request(
     verb: &str,
     url: &str,
@@ -329,7 +346,8 @@ fn request(
     reach: Reach,
 ) -> Result<(u32, String, Vec<u8>), String> {
     let started = Instant::now();
-    let plugin = reach != Reach::App;
+    let plugin = matches!(reach, Reach::Internet | Reach::Loopback | Reach::Lan);
+    let no_redirect = reach == Reach::AppNoRedirect;
     let (secure, name, port, path) = split_url(url, reach)?;
     let (mut server, mut headers) = (name.clone(), headers.to_string());
     let mut pinned = Vec::new();
@@ -422,10 +440,10 @@ fn request(
             proxy: AtomicBool::new(false),
             refused: OnceLock::new(),
         };
-        if plugin {
-            if WinHttpSetStatusCallback(handle, on_status, WINHTTP_CALLBACK_FLAGS, 0) == -1 {
-                return Err(last_error("WinHttpSetStatusCallback"));
-            }
+        if plugin && WinHttpSetStatusCallback(handle, on_status, WINHTTP_CALLBACK_FLAGS, 0) == -1 {
+            return Err(last_error("WinHttpSetStatusCallback"));
+        }
+        if plugin || no_redirect {
             let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             check(
                 WinHttpSetOption(
@@ -468,7 +486,7 @@ fn request(
             "WinHttpQueryHeaders",
         )?;
         let mut lines = String::new();
-        if plugin {
+        if plugin || no_redirect {
             let mut size = 0u32;
             let raw = WINHTTP_QUERY_RAW_HEADERS_CRLF;
             let none = core::ptr::null_mut();
@@ -478,7 +496,8 @@ fn request(
             if WinHttpQueryHeaders(handle, raw, PCWSTR::null(), ptr, &mut size, none.cast()) != 0 {
                 lines = String::from_utf16_lossy(&buf[..size as usize / 2]);
             }
-        } else if status != 200 {
+        }
+        if no_redirect || (!plugin && status != 200) {
             return Ok((status, lines, Vec::new()));
         }
         let mut body = Vec::new();
@@ -554,6 +573,16 @@ mod tests {
         );
         let error = get(&url, "PecoFence-test", "", 4).unwrap_err();
         assert!(larger_than(&error, 4) && !larger_than(&error, 5) && !larger_than("HTTP 404", 4));
+    }
+
+    #[test]
+    fn head_returns_the_redirect_destination_without_following_it() {
+        let destination = "https://github.com/Fleetglow/ZH-PecoFence/releases/tag/v0.5.6.1";
+        let port = serve(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+        let url = format!("http://127.0.0.1:{port}/releases/latest");
+        assert_eq!(head_redirect(&url, "PecoFence-test").unwrap(), destination);
     }
 
     #[test]

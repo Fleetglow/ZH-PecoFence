@@ -512,6 +512,19 @@ pub fn format_size_kb(bytes: u64, is_folder: bool) -> String {
     out
 }
 
+/// File infotip size: use MB or GB once the file reaches a whole unit.
+pub fn format_tooltip_size(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    let (divisor, unit) = match bytes {
+        GB.. => (GB, "GB"),
+        MB.. => (MB, "MB"),
+        _ => return format_size_kb(bytes, false),
+    };
+    let size = bytes as f64 / divisor as f64;
+    format!("{size:.2} {unit}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +537,15 @@ mod tests {
         assert_eq!(format_size_kb(1025, false), "2 KB");
         assert_eq!(format_size_kb(1_234_567, false), "1,206 KB");
         assert_eq!(format_size_kb(5, true), "");
+    }
+
+    #[test]
+    fn tooltip_sizes_use_the_largest_unit() {
+        assert_eq!(format_tooltip_size(0), "0 KB");
+        assert_eq!(format_tooltip_size(1024 * 1024 - 1), "1,024 KB");
+        assert_eq!(format_tooltip_size(1024 * 1024), "1.00 MB");
+        assert_eq!(format_tooltip_size(11_687 * 1024), "11.41 MB");
+        assert_eq!(format_tooltip_size(3 * 1024 * 1024 * 1024 / 2), "1.50 GB");
     }
 
     #[test]

@@ -5,10 +5,9 @@
 //! (`pecofence_core::zip_update`) and starts the new exe as it exits; when a step fails
 //! nothing is replaced, the release page opens and a card says so.
 //!
-//! A check asks GitHub's API first. Without a good answer within `ANSWER_WAIT` (a network that
-//! cannot reach GitHub, an error, a rate limit) it asks the project's website for its copy of
-//! the latest release (`update.json`); a release read there opens the site's download section
-//! as its page. When both fail, the page names the site's address and offers 「打开下载页」.
+//! A check asks GitHub's API first. On error or timeout, it reads the redirect from the fork's
+//! latest release page. A version found that way offers the release page for download.
+//! Named test instances can supply a local API and a fallback `update.json`.
 //!
 //! 自动检查更新 (Settings → 关于, on by default; the installer and ZIP editions, never the Store
 //! edition, a named test instance only with the test feed): about a minute after start and then
@@ -30,8 +29,7 @@ const URL_VAR: &str = "PECOFENCE_UPDATE_URL";
 /// the file is asked for at the test feed's own origin).
 const SITE_URL_VAR: &str = "PECOFENCE_UPDATE_SITE_URL";
 const MAX_RELEASE_JSON: usize = 1024 * 1024;
-/// How long each request of a check may take. WinHTTP's own timeouts let a network that cannot
-/// reach GitHub hang for up to a minute; after this long the check goes on to the site's file.
+/// How long each request of a check may take before trying the fallback or reporting failure.
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// The automatic check, a card that waits, the check after a resume (`TIMER_UPDATE_CHECK`,
 /// `TIMER_UPDATE_CARD`, `TIMER_UPDATE_RESUME`); retried while the App is borrowed.
@@ -218,17 +216,22 @@ pub(super) fn get_within(
     max: usize,
     wait: std::time::Duration,
 ) -> std::result::Result<Vec<u8>, String> {
+    request_within(url, wait, move |address| {
+        pecofence_platform::http::get(address, &user_agent(), headers, max)
+    })
+}
+
+fn request_within<T: Send + 'static>(
+    url: &str,
+    wait: std::time::Duration,
+    request: impl FnOnce(&str) -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
     let (answer, waiting) = std::sync::mpsc::channel();
     let address = url.to_string();
     std::thread::Builder::new()
         .name("pecofence-update-get".into())
         .spawn(move || {
-            let _ = answer.send(pecofence_platform::http::get(
-                &address,
-                &user_agent(),
-                headers,
-                max,
-            ));
+            let _ = answer.send(request(&address));
         })
         .map_err(|e| e.to_string())?;
     waiting
@@ -250,12 +253,19 @@ fn check(test_instance: bool, ui_language: &str) -> std::result::Result<Done, St
     let started = Instant::now();
     let github = get_in_time(&url, "Accept: application/vnd.github+json")
         .and_then(|body| updates::parse_release(&String::from_utf8_lossy(&body), &base));
-    let mut release = match github {
-        Ok(release) => release,
-        Err(first) => {
-            let Some(site) = site.as_deref() else {
-                return Err(first);
-            };
+    let mut release = match (github, site.as_deref()) {
+        (Ok(release), _) => release,
+        (Err(first), None) => {
+            tracing::info!(error = %first, "update: GitHub API failed; asking the release page");
+            let release = request_within(&updates::download_page(), ANSWER_WAIT, |url| {
+                pecofence_platform::http::head_redirect(url, &user_agent())
+            })
+            .and_then(|location| updates::parse_latest_release_redirect(&location))
+            .map_err(|second| format!("GitHub API: {first}; release page: {second}"))?;
+            tracing::info!(version = %release.version, "update: answer from the release page");
+            release
+        }
+        (Err(first), Some(site)) => {
             tracing::info!(
                 error = %first,
                 waited_ms = started.elapsed().as_millis() as u64,

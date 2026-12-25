@@ -627,7 +627,7 @@
   "打开下载页": "Open download page",
   "有新版本 {0}。安装时 PecoFence 会先退出，装好后自动重新打开。": "Version {0} is available. PecoFence closes during the update and opens again afterwards.",
   "正在下载新版本…": "Downloading the new version…",
-  "请稍后再试，或到 pecofence.jiang.jp 下载最新版本：没能连上 GitHub 和 PecoFence 网站，检查不了更新。": "Try again later, or get the latest version from pecofence.jiang.jp: couldn't reach GitHub or the PecoFence website to check for updates.",
+  "检查更新失败，请稍后再试": "Couldn't check for updates. Try again later.",
   "请稍后再试，或到 pecofence.jiang.jp 下载最新版本：没能下载新版本。": "Try again later, or get the latest version from pecofence.jiang.jp: couldn't download the update.",
   "没能自动更新，请在打开的页面下载新版本。": "The update couldn't be installed automatically. Download the new version from the page that just opened.",
   "为空时自动隐藏": "Hide when empty",

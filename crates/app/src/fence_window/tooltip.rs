@@ -322,7 +322,7 @@ impl FenceViewState {
                     if !it.is_folder {
                         s.push_str(&pecofence_core::i18n::format(
                             "\n大小: {0}",
-                            &[fileinfo::format_size_kb(it.size, false).to_string()],
+                            &[fileinfo::format_tooltip_size(it.size)],
                         ));
                     }
                     s.push_str(&pecofence_core::i18n::format(
